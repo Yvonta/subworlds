@@ -1,0 +1,40 @@
+# subworlds.conf - Yvonta Subworlds client configuration.
+#
+# Copy to subworlds.conf and fill in. Loading works the shared
+# Yvonta way: built-in defaults, then this file, then
+# SUBWORLDS_ environment variables win (SUBWORLDS_AXONURL,
+# SUBWORLDS_APIBASEURL, SUBWORLDS_APIKEY, SUBWORLDS_USERID,
+# SUBWORLDS_WORLDID). The file path comes from --config, else
+# SUBWORLDS_CONFIG, else ./subworlds.conf.
+#
+# This file can hold credentials. Keep the filled-in copy at
+# 0600 and never commit it.
+
+# Axon WebSocket endpoint. Default is Dirk's local stack.
+axonurl=ws://127.0.0.1:17903
+
+# Yvonta API base URL (the client appends /appapi/v2).
+# Default is the same local stack's API port.
+apibaseurl=http://127.0.0.1:17901
+
+# The application's maintainer Api-Token. This is not your
+# personal login: the API requires an Api-Token header on
+# every call, the login call included (the flow EgoLink
+# proved), and Axon requires the same token in its hello.
+# Step 2's login scene asks for your email and password and
+# issues your personal userid through the API; it is never
+# written to this file.
+apikey=
+
+# FALLBACK ONLY (step 1's path): a ready-made userid login
+# token for your own user row. Leave this empty for the
+# login scene. If BOTH apikey and userid are filled in, the
+# client skips the login scene and uses the pair directly,
+# exactly as step 1 did. Not a clone's userid: with a clone's
+# userid Axon refuses the hello (409).
+userid=
+
+# The world the Upworld doorway points at (a label; the
+# world you actually land in is your API account's worldid,
+# as with every Axon client).
+worldid=1
