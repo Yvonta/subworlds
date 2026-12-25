@@ -13,6 +13,9 @@
  *   getLabel()  -> "..."         setLabel("...")
  *   getPosition() -> [x, y, z]   (the position in the map)
  *   getOffset() -> [x, y, z]     setOffset(x, y, z)
+ *   getRotation() -> [rx, ry, rz]  setRotation(rx, ry, rz)
+ *                                (step 5; degrees, the map's
+ *                                rotation first)
  *   now()       -> world clock, seconds since world entry
  *   log("...")  -> the client's log, prefixed with the id
  *   fields      -> the block's `fields` object from the map

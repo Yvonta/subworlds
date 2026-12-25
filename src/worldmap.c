@@ -2,6 +2,7 @@
 
 #include "worldmap.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -34,6 +35,260 @@ static int WORLDMAP_CLAMPCOLOUR(double value)
   return (int)value;
 }
 
+/* Step 5: the built-in texture and material names a map
+   may use. The client owns what the names mean (app.c
+   generates the textures and holds the shaders); the map
+   only names them, so no image or shader data ever rides
+   in a map document. */
+static const char *const WORLDMAP_TEXTURENAMES[WORLDMAPTEXTURE_COUNT] = {
+  "", "brick", "wood", "stone", "asphalt", "grass", "glass", "metal"
+};
+
+static int WORLDMAP_TEXTUREFROMNAME(const char *name)
+{
+  for(int i = 1; i < WORLDMAPTEXTURE_COUNT; i++)
+  {
+    if(strcmp(name, WORLDMAP_TEXTURENAMES[i]) == 0)
+    {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static int WORLDMAP_MATERIALFROMNAME(const char *name)
+{
+  if(strcmp(name, "matte") == 0) return WORLDMAPMATERIAL_MATTE;
+  if(strcmp(name, "glass") == 0) return WORLDMAPMATERIAL_GLASS;
+  if(strcmp(name, "metal") == 0) return WORLDMAPMATERIAL_METAL;
+  if(strcmp(name, "emissive") == 0) return WORLDMAPMATERIAL_EMISSIVE;
+  if(strcmp(name, "water") == 0) return WORLDMAPMATERIAL_WATER;
+  return -1;
+}
+
+/* Step 5: reads one flat JSON number array (a mesh's
+   vertices, normals, uvs or indices) into a malloc'd
+   float array. Every element must be a finite number and
+   the element count must sit between mincount and
+   maxcount; anything else frees and fails. The caller
+   owns the array on success. */
+static BOOL WORLDMAP_FLOATARRAY(cJSON *item, int mincount, int maxcount,
+                                float **out, int *count)
+{
+  *out = NULL;
+  *count = 0;
+  if(!item || !cJSON_IsArray(item))
+  {
+    return FALSE;
+  }
+  int n = cJSON_GetArraySize(item);
+  if(n < mincount || n > maxcount)
+  {
+    return FALSE;
+  }
+  float *values = (float *)malloc((size_t)n * sizeof(float));
+  if(!values)
+  {
+    return FALSE;
+  }
+  for(int i = 0; i < n; i++)
+  {
+    cJSON *part = cJSON_GetArrayItem(item, i);
+    if(!part || !cJSON_IsNumber(part) || !isfinite(part->valuedouble))
+    {
+      free(values);
+      return FALSE;
+    }
+    values[i] = (float)part->valuedouble;
+  }
+  *out = values;
+  *count = n;
+  return TRUE;
+}
+
+/* Step 5: flat normals for a mesh the map gave no normals
+   for - each triangle's own face normal, written to its
+   three vertices (a later triangle overwrites an earlier
+   one's normal on a shared vertex; flat shading is the
+   honest look for generated geometry without normals). */
+static void WORLDMAP_FLATNORMALS(const float *vertices, const unsigned short *indices,
+                                 int indexcount, float *normals, int vertexcount)
+{
+  memset(normals, 0, (size_t)vertexcount * 3 * sizeof(float));
+  for(int i = 0; i + 2 < indexcount; i += 3)
+  {
+    const float *a = vertices + (size_t)indices[i] * 3;
+    const float *b = vertices + (size_t)indices[i + 1] * 3;
+    const float *c = vertices + (size_t)indices[i + 2] * 3;
+    float ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+    float vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    float nx = uy * vz - uz * vy;
+    float ny = uz * vx - ux * vz;
+    float nz = ux * vy - uy * vx;
+    float length = sqrtf(nx * nx + ny * ny + nz * nz);
+    if(length > 0.0f)
+    {
+      nx /= length;
+      ny /= length;
+      nz /= length;
+    }
+    for(int k = 0; k < 3; k++)
+    {
+      float *target = normals + (size_t)indices[i + k] * 3;
+      target[0] = nx;
+      target[1] = ny;
+      target[2] = nz;
+    }
+  }
+}
+
+/* Step 5: parses and validates one mesh's arrays out of
+   an objects entry into locals the caller commits (or
+   frees) at the end of the block parse. On success the
+   block's size fields hold the bounding box when the map
+   gave no usable size. */
+static BOOL WORLDMAP_PARSEMESH(cJSON *entry, WORLDMAPBLOCK *block,
+                               float **vertices, float **normals, float **uvs,
+                               unsigned short **indices,
+                               int *vertexcount, int *indexcount)
+{
+  *vertices = NULL;
+  *normals = NULL;
+  *uvs = NULL;
+  *indices = NULL;
+  *vertexcount = 0;
+  *indexcount = 0;
+
+  float *rawindices = NULL;
+  int rawindexcount = 0;
+  int floats = 0;
+
+  if(!WORLDMAP_FLOATARRAY(cJSON_GetObjectItemCaseSensitive(entry, "vertices"),
+                          3, WORLDMAP_MESHMAXVERTICES * 3, vertices, &floats))
+  {
+    return FALSE;
+  }
+  if(floats % 3 != 0)
+  {
+    goto fail;
+  }
+  *vertexcount = floats / 3;
+
+  if(!WORLDMAP_FLOATARRAY(cJSON_GetObjectItemCaseSensitive(entry, "indices"),
+                          3, WORLDMAP_MESHMAXINDICES, &rawindices, &rawindexcount))
+  {
+    goto fail;
+  }
+  if(rawindexcount % 3 != 0)
+  {
+    goto fail;
+  }
+  *indices = (unsigned short *)malloc((size_t)rawindexcount * sizeof(unsigned short));
+  if(!*indices)
+  {
+    goto fail;
+  }
+  for(int i = 0; i < rawindexcount; i++)
+  {
+    double value = (double)rawindices[i];
+    if(value < 0.0 || value != (double)(int)value || (int)value >= *vertexcount)
+    {
+      goto fail; /* an index must name an existing vertex, exactly */
+    }
+    (*indices)[i] = (unsigned short)(int)value;
+  }
+  *indexcount = rawindexcount;
+  free(rawindices);
+  rawindices = NULL;
+
+  cJSON *normalsitem = cJSON_GetObjectItemCaseSensitive(entry, "normals");
+  if(normalsitem)
+  {
+    int normalfloats = 0;
+    if(!WORLDMAP_FLOATARRAY(normalsitem, *vertexcount * 3, *vertexcount * 3,
+                            normals, &normalfloats))
+    {
+      goto fail;
+    }
+  }
+  else
+  {
+    *normals = (float *)malloc((size_t)(*vertexcount) * 3 * sizeof(float));
+    if(!*normals)
+    {
+      goto fail;
+    }
+    WORLDMAP_FLATNORMALS(*vertices, *indices, *indexcount, *normals, *vertexcount);
+  }
+
+  cJSON *uvsitem = cJSON_GetObjectItemCaseSensitive(entry, "uvs");
+  if(uvsitem)
+  {
+    int uvfloats = 0;
+    if(!WORLDMAP_FLOATARRAY(uvsitem, *vertexcount * 2, *vertexcount * 2,
+                            uvs, &uvfloats))
+    {
+      goto fail;
+    }
+  }
+  else
+  {
+    *uvs = (float *)calloc((size_t)(*vertexcount) * 2, sizeof(float));
+    if(!*uvs)
+    {
+      goto fail;
+    }
+  }
+
+  /* size is optional for a mesh: without a usable one the
+     bounding box stands in (it is also where the label
+     floats, via sy). */
+  {
+    float size[3];
+    if(WORLDMAP_VEC(cJSON_GetObjectItemCaseSensitive(entry, "size"), size, 3)
+       && isfinite(size[0]) && isfinite(size[1]) && isfinite(size[2]))
+    {
+      block->sx = size[0];
+      block->sy = size[1];
+      block->sz = size[2];
+    }
+    else
+    {
+      float minx = (*vertices)[0], maxx = (*vertices)[0];
+      float miny = (*vertices)[1], maxy = (*vertices)[1];
+      float minz = (*vertices)[2], maxz = (*vertices)[2];
+      for(int i = 1; i < *vertexcount; i++)
+      {
+        const float *p = *vertices + (size_t)i * 3;
+        if(p[0] < minx) minx = p[0];
+        if(p[0] > maxx) maxx = p[0];
+        if(p[1] < miny) miny = p[1];
+        if(p[1] > maxy) maxy = p[1];
+        if(p[2] < minz) minz = p[2];
+        if(p[2] > maxz) maxz = p[2];
+      }
+      block->sx = maxx - minx;
+      block->sy = maxy - miny;
+      block->sz = maxz - minz;
+    }
+  }
+  return TRUE;
+
+fail:
+  free(*vertices);
+  free(*normals);
+  free(*uvs);
+  free(*indices);
+  free(rawindices);
+  *vertices = NULL;
+  *normals = NULL;
+  *uvs = NULL;
+  *indices = NULL;
+  *vertexcount = 0;
+  *indexcount = 0;
+  return FALSE;
+}
+
 /* Fills one block from one objects entry. Returns FALSE
    when the entry misses a required field or names a type
    this client does not know; the caller skips it. */
@@ -41,6 +296,18 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
 {
   memset(block, 0, sizeof(WORLDMAPBLOCK));
   block->a = 255;
+  block->material = WORLDMAPMATERIAL_MATTE;
+
+  /* step 5 mesh arrays live in locals until the whole
+     entry has parsed; they are committed to the block at
+     the end, so a late failure frees them here instead of
+     leaking them into a skipped slot. */
+  float *meshvertices = NULL;
+  float *meshnormals = NULL;
+  float *meshuvs = NULL;
+  unsigned short *meshindices = NULL;
+  int meshvertexcount = 0;
+  int meshindexcount = 0;
 
   cJSON *id = cJSON_GetObjectItemCaseSensitive(entry, "id");
   cJSON *type = cJSON_GetObjectItemCaseSensitive(entry, "type");
@@ -59,6 +326,10 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
   else if(strcmp(type->valuestring, "sphere") == 0)
   {
     block->type = WORLDMAPTYPE_SPHERE;
+  }
+  else if(strcmp(type->valuestring, "mesh") == 0)
+  {
+    block->type = WORLDMAPTYPE_MESH;
   }
   else
   {
@@ -85,7 +356,7 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
     block->sy = size[1];
     block->sz = size[2];
   }
-  else
+  else if(block->type == WORLDMAPTYPE_SPHERE)
   {
     float size[1];
     if(!WORLDMAP_VEC(cJSON_GetObjectItemCaseSensitive(entry, "size"), size, 1))
@@ -96,10 +367,19 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
     block->sy = size[0];
     block->sz = size[0];
   }
+  else if(!WORLDMAP_PARSEMESH(entry, block, &meshvertices, &meshnormals, &meshuvs,
+                              &meshindices, &meshvertexcount, &meshindexcount))
+  {
+    return FALSE; /* the helper has already freed its locals */
+  }
 
   cJSON *colour = cJSON_GetObjectItemCaseSensitive(entry, "colour");
   if(!colour || !cJSON_IsArray(colour) || cJSON_GetArraySize(colour) < 3)
   {
+    free(meshvertices);
+    free(meshnormals);
+    free(meshuvs);
+    free(meshindices);
     return FALSE;
   }
   int channels[4] = {0, 0, 0, 255};
@@ -113,6 +393,10 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
     cJSON *part = cJSON_GetArrayItem(colour, i);
     if(!part || !cJSON_IsNumber(part))
     {
+      free(meshvertices);
+      free(meshnormals);
+      free(meshuvs);
+      free(meshindices);
       return FALSE;
     }
     channels[i] = WORLDMAP_CLAMPCOLOUR(part->valuedouble);
@@ -121,6 +405,50 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
   block->g = channels[1];
   block->b = channels[2];
   block->a = channels[3];
+
+  /* Step 5, all optional: rotation in degrees (a
+     malformed one is ignored, like a malformed label),
+     and the texture/material names. An unknown NAME is
+     worth one log line, because the block then quietly
+     looks plainer than its author meant. */
+  {
+    float rotation[3];
+    if(WORLDMAP_VEC(cJSON_GetObjectItemCaseSensitive(entry, "rotation"), rotation, 3)
+       && isfinite(rotation[0]) && isfinite(rotation[1]) && isfinite(rotation[2]))
+    {
+      block->rotx = rotation[0];
+      block->roty = rotation[1];
+      block->rotz = rotation[2];
+    }
+    cJSON *texture = cJSON_GetObjectItemCaseSensitive(entry, "texture");
+    if(texture && cJSON_IsString(texture) && texture->valuestring)
+    {
+      int found = WORLDMAP_TEXTUREFROMNAME(texture->valuestring);
+      if(found >= 0)
+      {
+        block->texture = found;
+      }
+      else
+      {
+        E("worldmap: block '%s': unknown texture '%s', flat colour used",
+          id->valuestring, texture->valuestring);
+      }
+    }
+    cJSON *material = cJSON_GetObjectItemCaseSensitive(entry, "material");
+    if(material && cJSON_IsString(material) && material->valuestring)
+    {
+      int found = WORLDMAP_MATERIALFROMNAME(material->valuestring);
+      if(found >= 0)
+      {
+        block->material = found;
+      }
+      else
+      {
+        E("worldmap: block '%s': unknown material '%s', matte used",
+          id->valuestring, material->valuestring);
+      }
+    }
+  }
 
   snprintf(block->id, sizeof(block->id), "%s", id->valuestring);
 
@@ -137,6 +465,10 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
     block->script = strdup(script->valuestring);
     if(!block->script)
     {
+      free(meshvertices);
+      free(meshnormals);
+      free(meshuvs);
+      free(meshindices);
       return FALSE;
     }
   }
@@ -149,9 +481,20 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
     {
       free(block->script);
       block->script = NULL;
+      free(meshvertices);
+      free(meshnormals);
+      free(meshuvs);
+      free(meshindices);
       return FALSE;
     }
   }
+
+  block->vertices = meshvertices;
+  block->normals = meshnormals;
+  block->uvs = meshuvs;
+  block->indices = meshindices;
+  block->vertexcount = meshvertexcount;
+  block->indexcount = meshindexcount;
 
   block->used = TRUE;
   return TRUE;
@@ -234,6 +577,10 @@ void WORLDMAP_DESTROY(WORLDMAP *v)
   {
     free(v->blocks[i].script);
     free(v->blocks[i].fieldsjson);
+    free(v->blocks[i].vertices);
+    free(v->blocks[i].normals);
+    free(v->blocks[i].uvs);
+    free(v->blocks[i].indices);
   }
   free(v->blocks);
   free(v);

@@ -536,12 +536,193 @@ test suite verbatim (see below).
    keeps ticking and the door still opens. Remove the
    script and re-run the SQL to restore the seed.
 
+## Stap 5 — meshes, rotation, textures, materials (Dirk named it, 2026-12-25)
+
+Step 4's blocks could only be boxes and balls in flat
+colours. Dirk's next step, in his words: objects should
+make other shapes with vertices and indices, normals and
+uvs — and the other things as standard built-ins: shaders,
+textures. (His New York map, built with Gemini the same
+evening, is all boxes because the Flatiron had to be one;
+this step is what that map was asking for.) One rule
+carries the whole step: **the map names things, the client
+owns what the names mean** — no image data and no shader
+code ever arrives as map data.
+
+### The mesh shape
+
+A third `type`: `"mesh"`, the block's own geometry as raw
+arrays in the map entry:
+
+```json
+{"id": "flatiron", "type": "mesh",
+ "position": [0, 3, -14], "colour": [152, 134, 114],
+ "vertices": [-2,-3,-1.5, ...], "indices": [0, 1, 2, ...],
+ "normals": [...], "uvs": [...]}
+```
+
+- `vertices` — flat `[x, y, z]` triples, **relative to
+  the block's position** (its centre). `indices` — flat
+  triangle triples into the vertices. `normals` — one
+  `[x, y, z]` per vertex, **optional**: absent, the
+  parser computes flat normals from the indices.
+  `uvs` — one `[u, v]` per vertex, optional: absent,
+  zeros.
+- `size` is **optional** for a mesh and unused for
+  drawing; without it the parser fills it with the
+  mesh's bounding box (which is also where the label
+  floats).
+- Hard validation in the parser (`src/worldmap.c`): at
+  most **8192 vertices** and **24576 indices** per block,
+  the index count a multiple of 3, every index naming an
+  existing vertex, the array lengths in agreement, and
+  every number finite. A mesh that breaks a rule is
+  skipped per-entry with the usual log line — never a
+  crash, never a half-loaded world. The vertex cap also
+  keeps indices inside raylib's unsigned-short range.
+- The client builds a raylib `Mesh` from the arrays once
+  at map load (`UploadMesh` via `LoadModelFromMesh`),
+  draws it per frame under the block's transform, and
+  unloads it on world exit. The arrays are **copied**
+  into the model: the map frees its own, the model frees
+  its copies, neither frees the other's.
+
+### Rotation
+
+Every shape gains an optional `"rotation": [rx, ry, rz]`
+in **degrees**, applied around the block's own centre.
+All blocks now draw through a per-block raylib `Model`
+(boxes and spheres included — `GenMeshCube` /
+`GenMeshSphere` at build time) under one transform:
+rotation first, then the position plus the script's
+offset. Scripts gain the matching pair next to the
+offset pair: `getRotation()` / `setRotation(rx, ry, rz)`,
+starting from the map's rotation. Rotation is **visual
+only** — Axon's geometry (rooms, walls, hearing) never
+sees it, exactly as the offset never moved a block's map
+position.
+
+### Built-in textures, by name
+
+An optional `"texture"` names one of a small built-in
+set — **brick, wood, stone, asphalt, grass, glass,
+metal** — that the client **generates procedurally** at
+startup (256×256 deterministic patterns, the same on
+every machine; no image files, no downloads). The name
+resolves to the generated `Texture2D` on the block
+model's diffuse map; the block's colour tints it. Boxes
+and meshes draw with their UVs (raylib's cube/sphere
+UVs; a mesh's own `uvs`). An unknown name falls back to
+flat colour with one log line.
+
+### Built-in materials, by name
+
+An optional `"material"` names the shading: **matte**
+(the default look of steps 1–4), **glass** (drawn at
+about 0.35 alpha), **metal** and **emissive** and
+**water** — the last three are small GLSL shaders
+**compiled into the client** (`src/app.c`): metal is one
+directional light with a diffuse term and a specular
+highlight (the camera position is fed in per frame),
+emissive is unlit and brighter than matte, water scrolls
+and wobbles its UVs on a `time` uniform at about 0.8
+alpha. No shader code ever comes from map data — a map
+names a material and that is all. An unknown name falls
+back to matte with one log line. Texture and material
+combine freely; for glass and water the material sets
+the alpha over the colour's.
+
+### The converter: AI models in
+
+AI 3D generators export Wavefront `.obj`; the map wants
+the arrays above. `tools/obj2mesh.py` (Python, standard
+library only) bridges them:
+
+```sh
+python3 tools/obj2mesh.py model.obj [--size METRES] [-o out.json]
+```
+
+It reads `v`/`vt`/`vn`/`f` (polygon faces fan-triangulated,
+vertices deduplicated per position/normal/uv combination),
+recentres on the bounding-box centre — a mesh block's
+vertices are relative to its position — and with
+`--size` scales uniformly so the largest dimension is
+that many metres. Normals and uvs ride along when the
+`.obj` carries them and are omitted when it does not
+(the parser's defaults cover both). The output is one
+map-object fragment; add `id`, `position` and `colour`
+in the map. `tools/prism.obj` is the hand-written test
+input — a triangular prism, the Flatiron shape — and its
+converted fragment is in the test suite verbatim.
+
+### The demo seed
+
+`seed/newyork-mesh-demo.json` / `.sql` is a **separate
+tiny demo world** (the family-home seed is untouched):
+the converted prism as a brick-textured mesh that slowly
+turns on its script, a water-material plane, a glass box
+(glass texture + glass material) and an emissive sphere
+that pulses. Its geometry half mirrors the New York
+map's minimal shape — one open room, no walls, the spawn
+trio — so it publishes the same way. Load it into its
+**own** world, not over the family home:
+
+```sh
+# set @worldid / @createdby at the top of the .sql first
+mariadb yvontaapi < seed/newyork-mesh-demo.sql
+```
+
+### Live test for step 5 (Dirk's machine)
+
+1. Load the demo seed into a fresh world (above) and
+   point the account you log in with at that world, the
+   way Stefan's world 2 works.
+2. Enter the world. Four objects: the **brick prism**
+   stands turned 30° and slowly keeps turning (its
+   script's `setRotation`), the **water plane** drifts
+   and glints, the **glass box** is see-through, the
+   **lamp sphere** glows and pulses.
+3. What only your screen can judge: whether the brick
+   wraps the prism the way the UVs say, whether metal's
+   highlight moves as you walk (try a `material: "metal"`
+   block of your own), and how two transparent blocks
+   behind each other sort — the client does not sort
+   transparent blocks against each other in this step.
+
+### Stap 5.1 — the ImageDrawLineV fix (2026-12-25)
+
+Dirk's first real build of step 5 stopped in
+`APP_MAKETEXTURE`: the procedural textures drew their
+lines with `ImageDrawLine(&image, (Vector2){...},
+(Vector2){...}, color)` — but in the real raylib,
+`ImageDrawLine` takes plain int coordinates; the
+Vector2 form is a different function, `ImageDrawLineV`.
+All five calls (wood, grass, two in glass, metal) now
+call `ImageDrawLineV`, arguments unchanged. The bug
+survived the headless checks because the stub header in
+`tests/stubs/raylib.h` declared `ImageDrawLine` with
+the Vector2 signature — the stub itself was wrong.
+Two fixes against a repeat: the stub now declares both
+forms with their real signatures (plus the real `bool`
+returns of `WindowShouldClose`, `IsKeyDown`,
+`IsKeyPressed` and `IsMouseButtonPressed`), so the old
+call is now a compile error against the stub too; and
+all fifteen client sources were type-checked against
+the **real** `raylib.h`/`raymath.h` (raysan5 master,
+and the 5.5 release — `ImageDrawLineV` has the same
+signature in 5.0, 5.5 and master, so the fix is right
+across versions): zero warnings, and no other
+signature mismatch anywhere. Suite still 198/198,
+plain and ASan/UBSan.
+
 ## What this is not yet
 
 No avatars or GLB, no world editing, one world choice
 in the Upworld. Smart blocks are slice 1 (see stap 4
-above for what is deliberately later). All of that is
-later steps, in the order Dirk names them.
+above for what is deliberately later), and step 5's
+surfaces are the built-in set only — a map cannot bring
+its own images or shaders. All of that is later steps,
+in the order Dirk names them.
 
 ## Build and run (Dirk's machine)
 
@@ -600,17 +781,36 @@ demo found.
 - `src/worldmap.c/.h` — new in step 3: the map document
   parser — the `objects` array into blocks (type,
   position, size, colour, label, fields, script), with
-  per-block skip-on-error.
+  per-block skip-on-error. Step 5 added the `mesh` type
+  (vertices/indices/normals/uvs with caps and
+  validation, flat normals computed when omitted),
+  `rotation`, and the `texture`/`material` name fields.
 - `src/smartscript.c/.h` — new in step 4: one QuickJS
   runtime per scripted block; the script API (colour,
   label, position, offset, `now()`, `log()`, `fields`),
   the events (tick/approach/leave/use), and the hard
   per-call budget that pauses an overrunning script.
+  Step 5 added the rotation pair (`getRotation` /
+  `setRotation`) beside the offset pair.
+- `src/app.c` step 5 lives here too: the procedural
+  texture generator, the three built-in material
+  shaders as GLSL strings, and the per-block Model
+  build/draw/free path (`APP_BUILDMODELS`,
+  `APP_DRAWMAP`).
 - `third_party/quickjs/` — the vendored QuickJS engine
   (2024-01-13, MIT — see its `LICENSE` there).
 - `seed/familyhome-map.json` / `seed/familyhome-map.sql` —
   the family home as data (step 3): the map document and
   the SQL that publishes it as a world's version 1.
+- `seed/newyork-mesh-demo.json` / `.sql` — step 5's demo
+  world: the converted prism mesh with brick texture and
+  a turning script, a water plane, a glass box, an
+  emissive sphere. Its own world, not the family home.
+- `tools/obj2mesh.py` — step 5's converter: Wavefront
+  `.obj` (what AI 3D generators export) to a mesh map
+  object, recentred and optionally scaled. Python
+  standard library only. `tools/prism.obj` is its
+  hand-written test input.
 - `src/audio.c/.h` — new in step 2: the miniaudio wrapper —
   duplex device, push-to-talk capture ring, per-speaker
   jitter-buffered playback. The device-free core is what
@@ -637,7 +837,8 @@ demo found.
   the helpers from the Aura protocol step.
 - `tests/stubs/raylib.h` — a declarations-only stub used for
   headless compile checks where raylib is not installed.
-  Never link against it.
+  Never link against it. `tests/stubs/raymath.h` is its
+  companion for the three matrix helpers step 5 uses.
 
 Style follows Dirk's C conventions, as in the API, Axon and
 Brains: `FILENAME_FUNCTIONNAME` capitals, one typedef struct
@@ -647,7 +848,7 @@ lowercase config keys without underscores.
 
 ## Verified here (build VM, no raylib, no display)
 
-- `tests/test_protocol.c`: **146/146 checks pass**, in a plain
+- `tests/test_protocol.c`: **198/198 checks pass**, in a plain
   build and in an ASan/UBSan build — wire sizes (BUSPACKAGE
   4112, HELLO 256 with userid at offset 128, MOVEINPUT 16,
   MOVESTATE 32, speaker header 8), Axon-shaped
@@ -681,16 +882,29 @@ lowercase config keys without underscores.
   the script API (position, colour round-trip, `now()`,
   `log()`).
 - All fifteen client sources compile with
-  `gcc -std=c11 -Wall -Wextra` against the stub raylib header
+  `gcc -std=c11 -Wall -Wextra` against the stub raylib
+  header (extended in step 5 with the model/mesh/material/
+  texture/shader declarations, plus a stub raymath.h)
   and the real libwebsockets/cJSON headers: **zero
   warnings** (miniaudio's implementation unit included;
   the vendored QuickJS sources build with `-w`, as
   third-party code — and under ASan but not UBSan, whose
   nonnull-argument checks upstream QuickJS trips).
+  Step 5.1 added the stronger check the stub cannot
+  give: all fifteen sources also compile warning-free
+  against the **real** `raylib.h`/`raymath.h` headers
+  (raysan5 master and the 5.5 release) — that is the
+  check that would have caught the `ImageDrawLine`
+  signature bug before it reached Dirk's machine, and
+  the stub's declarations were re-verified against the
+  real header line by line at the same time.
 - The CMake build itself was exercised here with a stub
   raylib config package (the VM has no raylib): configure
   plus the `test_protocol` target build and run, plain
-  and `-DSUBWORLDS_ASAN=ON` — 146/146 both ways.
+  and `-DSUBWORLDS_ASAN=ON`. Step 5's suite was built and
+  run with the direct gcc line (the same sources and
+  flags the CMake test target uses), plain and
+  ASan/UBSan: 198/198 both ways.
 - The API side was verified live here too: the API's own
   suite still passes **18/18** with `mapget` built in,
   and a smoke run against the real API + a real database
@@ -704,6 +918,29 @@ lowercase config keys without underscores.
   the client's own parser and script engine: 14 blocks,
   the clock labels `00:00:01` after one ticked second,
   and the door's offset reaches −1.15 on approach.
+- Step 5 added to the suite: the mesh parser — a valid
+  minimal mesh with normals/uvs carried through; a mesh
+  without them (flat normals computed: the fixture
+  triangle faces +z; uvs zero; the bounding box as size);
+  four broken meshes skipped per-block with a plain box
+  surviving beside them (index out of range, normals of
+  the wrong length, an index count that is not a
+  multiple of 3, a `1e999` vertex that parses to
+  infinity); both caps refused (8193 vertices, 24579
+  indices, generated into the fixture); rotation /
+  texture / material parsing, with unknown names falling
+  back (flat colour, matte) and the blocks kept; the
+  converter's prism fragment **verbatim** (18 vertices,
+  24 indices, bounding box 4×6×3, the hypotenuse normal
+  carried through); and a scripted mesh block that
+  ticks, approaches and uses while its script turns it
+  with `setRotation` and reads the angle back with
+  `getRotation`. The demo seed was also run through the
+  real parser and engine here: 4 blocks, the prism's
+  rotation at exactly 60° after two ticked seconds, the
+  lamp mid-pulse, nothing paused. The converter itself
+  was run on `tools/prism.obj` (18 vertices, 8 triangles
+  out) and its `--size` path by hand.
 
 ## Only Dirk's machine can prove
 
@@ -733,6 +970,16 @@ lowercase config keys without underscores.
   the feel are his screen's to judge. Also open: whether
   step 2.2's 30-second playback ring ends the swallowed
   audio for good with Stefan's long sentences.
+- **Step 5's rendering, whole and entire**: there is no
+  raylib on this VM, so no mesh has been drawn here, no
+  texture generated on a GPU, no shader compiled. The
+  parser, the validation, the script side and the demo
+  seed's behaviour are proven headlessly (above); whether
+  the prism stands and turns, the brick wraps it as its
+  UVs say, the metal highlight moves with the camera,
+  the water glints and the glass is truly see-through —
+  and how two transparent blocks sort against each
+  other — is for the live test in the stap 5 section.
 
 ## Known limits (not defects)
 

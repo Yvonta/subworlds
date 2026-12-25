@@ -157,6 +157,39 @@ static JSValue SMARTSCRIPT_SETOFFSET(JSContext *ctx, JSValueConst this_val, int 
   return JS_UNDEFINED;
 }
 
+static JSValue SMARTSCRIPT_GETROTATION(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val; (void)argc; (void)argv;
+  WORLDMAPBLOCK *block = SMARTSCRIPT_BLOCK(ctx);
+  JSValue array = JS_NewArray(ctx);
+  if(!block)
+  {
+    return array;
+  }
+  JS_SetPropertyUint32(ctx, array, 0, JS_NewFloat64(ctx, block->rotx));
+  JS_SetPropertyUint32(ctx, array, 1, JS_NewFloat64(ctx, block->roty));
+  JS_SetPropertyUint32(ctx, array, 2, JS_NewFloat64(ctx, block->rotz));
+  return array;
+}
+
+static JSValue SMARTSCRIPT_SETROTATION(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  WORLDMAPBLOCK *block = SMARTSCRIPT_BLOCK(ctx);
+  if(block && argc >= 3)
+  {
+    double rotation[3] = {0, 0, 0};
+    for(int i = 0; i < 3; i++)
+    {
+      JS_ToFloat64(ctx, &rotation[i], argv[i]);
+    }
+    block->rotx = (float)rotation[0];
+    block->roty = (float)rotation[1];
+    block->rotz = (float)rotation[2];
+  }
+  return JS_UNDEFINED;
+}
+
 static JSValue SMARTSCRIPT_NOWFUNCTION(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val; (void)argc; (void)argv;
@@ -293,6 +326,10 @@ static void SMARTSCRIPT_REGISTERAPI(JSContext *ctx)
                     JS_NewCFunction(ctx, SMARTSCRIPT_GETOFFSET, "getOffset", 0));
   JS_SetPropertyStr(ctx, global, "setOffset",
                     JS_NewCFunction(ctx, SMARTSCRIPT_SETOFFSET, "setOffset", 3));
+  JS_SetPropertyStr(ctx, global, "getRotation",
+                    JS_NewCFunction(ctx, SMARTSCRIPT_GETROTATION, "getRotation", 0));
+  JS_SetPropertyStr(ctx, global, "setRotation",
+                    JS_NewCFunction(ctx, SMARTSCRIPT_SETROTATION, "setRotation", 3));
   JS_SetPropertyStr(ctx, global, "now",
                     JS_NewCFunction(ctx, SMARTSCRIPT_NOWFUNCTION, "now", 0));
   JS_SetPropertyStr(ctx, global, "log",

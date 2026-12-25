@@ -31,8 +31,19 @@
  * Step 4 slice 1 gives blocks with a `script` a small
  * JavaScript life of their own (smartscript): colour,
  * label, offset and events, under a hard per-call budget.
- * No avatars, no world editing yet.
+ *
+ * Step 5 gives blocks real shapes and surfaces: a `mesh`
+ * type with its own vertices/indices/normals/uvs, a
+ * `rotation` for every shape (scripts get getRotation/
+ * setRotation next to the offset pair), and built-in
+ * textures and materials that the map only NAMES - the
+ * client generates the textures procedurally and holds
+ * the shaders itself, so no image or shader code ever
+ * arrives as map data. Every block draws through its own
+ * raylib Model. No avatars, no world editing yet.
  */
+
+#include "raylib.h"
 
 #include "config.h"
 #include "commons.h"
@@ -92,6 +103,24 @@ typedef struct {
     APICLIENT *api;
     WORLDMAP *map;
     SMARTSCRIPTS *scripts;
+
+    /* step 5: one raylib Model per block (blockmodels runs
+       parallel to map->blocks; blockmodelused marks the
+       ones that built), and the built-in textures and
+       material shaders the map's names resolve to. All GL
+       state: built lazily inside APP_RUN, freed before
+       CloseWindow (APP_DESTROY only backstops). */
+    Model *blockmodels;
+    BOOL *blockmodelused;
+    int blockmodelcount;
+    Texture2D gfxtextures[WORLDMAPTEXTURE_COUNT];
+    Shader gfxmetal;
+    Shader gfxemissive;
+    Shader gfxwater;
+    int gfxwatertime;           /* the water shader's "time" uniform; -1 = not found */
+    int gfxmetalcamera;         /* the metal shader's "cameraPosition" uniform; -1 = not found */
+    BOOL gfxready;
+
     BOOL mapfromapi;
     long long mapworldid;       /* the world the current map was fetched for; 0 = none yet */
     BOOL maprefetchpending;     /* WELCOME landed elsewhere; APP_RUN refetches outside the callback */

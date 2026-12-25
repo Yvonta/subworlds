@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "raylib.h"
+#include "raymath.h"
 #include "log.h"
 
 /* The websocket receive callback carries no user pointer
@@ -410,6 +411,392 @@ static void APP_STOPTALK(APP *v, BOOL sendend)
   v->talking = FALSE;
 }
 
+/* ---- Step 5: built-in textures, materials, models -----
+   A map names a texture and a material; what those names
+   mean lives here, in the client, never in map data. The
+   textures are generated procedurally below (deterministic
+   patterns, the same on every machine, no image files and
+   no downloads), and the materials' shaders are the small
+   GLSL strings in this file, compiled in - no shader code
+   ever arrives from a map. Every block gets its own raylib
+   Model, built once when its map lands, so boxes, spheres
+   and meshes all draw through the same transform path:
+   rotation around the block's centre, then the position
+   plus the offset its script drives. */
+
+static const char *APP_GLSLVERT =
+  "#version 330\n"
+  "in vec3 vertexPosition;\n"
+  "in vec2 vertexTexCoord;\n"
+  "in vec3 vertexNormal;\n"
+  "in vec4 vertexColor;\n"
+  "uniform mat4 mvp;\n"
+  "uniform mat4 matModel;\n"
+  "out vec2 fragTexCoord;\n"
+  "out vec4 fragColor;\n"
+  "out vec3 fragNormal;\n"
+  "out vec3 fragPosition;\n"
+  "void main()\n"
+  "{\n"
+  "    fragTexCoord = vertexTexCoord;\n"
+  "    fragColor = vertexColor;\n"
+  "    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));\n"
+  "    fragNormal = normalize(mat3(matModel) * vertexNormal);\n"
+  "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+  "}\n";
+
+/* metal: one fixed directional light, a diffuse term and
+   a Blinn-Phong specular highlight. cameraPosition is set
+   per frame from the world camera (APP_DRAWMAP). */
+static const char *APP_GLSLMETAL =
+  "#version 330\n"
+  "in vec2 fragTexCoord;\n"
+  "in vec4 fragColor;\n"
+  "in vec3 fragNormal;\n"
+  "in vec3 fragPosition;\n"
+  "out vec4 finalColor;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform vec4 colDiffuse;\n"
+  "uniform vec3 cameraPosition;\n"
+  "void main()\n"
+  "{\n"
+  "    vec3 normal = normalize(fragNormal);\n"
+  "    vec3 lightdir = normalize(vec3(0.45, 0.8, 0.4));\n"
+  "    vec3 viewdir = normalize(cameraPosition - fragPosition);\n"
+  "    float diffuse = 0.3 + 0.7 * max(dot(normal, lightdir), 0.0);\n"
+  "    vec3 halfway = normalize(lightdir + viewdir);\n"
+  "    float specular = pow(max(dot(normal, halfway), 0.0), 48.0) * 0.85;\n"
+  "    vec4 base = texture(texture0, fragTexCoord) * colDiffuse * fragColor;\n"
+  "    finalColor = vec4(base.rgb * diffuse + specular, base.a);\n"
+  "}\n";
+
+/* emissive: unlit and brighter than the plain look - the
+   block glows with its own colour. */
+static const char *APP_GLSLEMISSIVE =
+  "#version 330\n"
+  "in vec2 fragTexCoord;\n"
+  "in vec4 fragColor;\n"
+  "out vec4 finalColor;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform vec4 colDiffuse;\n"
+  "void main()\n"
+  "{\n"
+  "    vec4 base = texture(texture0, fragTexCoord) * colDiffuse * fragColor;\n"
+  "    finalColor = vec4(base.rgb * 1.35, base.a);\n"
+  "}\n";
+
+/* water: the texture coordinates drift and wobble with
+   the `time` uniform (set per frame in APP_DRAWMAP), and
+   a soft glint walks over the surface. */
+static const char *APP_GLSLWATER =
+  "#version 330\n"
+  "in vec2 fragTexCoord;\n"
+  "in vec4 fragColor;\n"
+  "in vec3 fragPosition;\n"
+  "out vec4 finalColor;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform vec4 colDiffuse;\n"
+  "uniform float time;\n"
+  "void main()\n"
+  "{\n"
+  "    vec2 uv = fragTexCoord;\n"
+  "    uv.x += sin(uv.y * 24.0 + time * 1.4) * 0.02;\n"
+  "    uv.y += cos(uv.x * 20.0 + time * 1.1) * 0.02 + time * 0.02;\n"
+  "    vec4 base = texture(texture0, uv) * colDiffuse * fragColor;\n"
+  "    float glint = 0.07 * sin((fragPosition.x + fragPosition.z) * 6.0 + time * 2.2);\n"
+  "    finalColor = vec4(base.rgb + glint, base.a);\n"
+  "}\n";
+
+/* A tiny deterministic generator for the texture
+   patterns: the same seed gives the same texture on every
+   machine, so a named texture looks alike everywhere. */
+static unsigned int APP_GFXRAND(unsigned int *state)
+{
+  *state = *state * 1664525u + 1013904223u;
+  return (*state >> 16) & 0x7fffu;
+}
+
+static Image APP_MAKETEXTURE(int texture)
+{
+  const int size = 256;
+  unsigned int seed = 4241u + (unsigned int)texture * 7919u;
+  Image image;
+  switch(texture)
+  {
+    case WORLDMAPTEXTURE_BRICK:
+    {
+      /* mortar first, then offset rows of shaded bricks */
+      image = GenImageColor(size, size, (Color){172, 164, 152, 255});
+      for(int row = 0; row < 8; row++)
+      {
+        int offset = (row % 2) * 32;
+        for(int col = -1; col < 5; col++)
+        {
+          unsigned char r = (unsigned char)(146 + APP_GFXRAND(&seed) % 38);
+          unsigned char g = (unsigned char)(60 + APP_GFXRAND(&seed) % 20);
+          unsigned char b = (unsigned char)(46 + APP_GFXRAND(&seed) % 14);
+          ImageDrawRectangle(&image, col * 64 + offset + 3, row * 32 + 3, 58, 26,
+                             (Color){r, g, b, 255});
+        }
+      }
+      break;
+    }
+    case WORLDMAPTEXTURE_WOOD:
+    {
+      image = GenImageColor(size, size, (Color){150, 106, 66, 255});
+      for(int i = 0; i < 900; i++)
+      {
+        int x = (int)(APP_GFXRAND(&seed) % 200);
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)size);
+        int length = 12 + (int)(APP_GFXRAND(&seed) % 44);
+        Color grain = (APP_GFXRAND(&seed) % 2)
+          ? (Color){128, 86, 50, 255} : (Color){168, 124, 82, 255};
+        ImageDrawLineV(&image, (Vector2){(float)x, (float)y},
+                      (Vector2){(float)(x + length), (float)y}, grain);
+      }
+      for(int plank = 0; plank <= size; plank += 64)
+      {
+        ImageDrawRectangle(&image, 0, plank, size, 3, (Color){96, 64, 36, 255});
+      }
+      break;
+    }
+    case WORLDMAPTEXTURE_STONE:
+    {
+      image = GenImageColor(size, size, (Color){118, 118, 114, 255});
+      for(int row = 0; row < 4; row++)
+      {
+        for(int col = 0; col < 4; col++)
+        {
+          unsigned char shade = (unsigned char)(112 + APP_GFXRAND(&seed) % 36);
+          ImageDrawRectangle(&image, col * 64 + 2, row * 64 + 2, 60, 60,
+                             (Color){shade, shade, (unsigned char)(shade - 4), 255});
+        }
+      }
+      for(int i = 0; i < 1500; i++)
+      {
+        int x = (int)(APP_GFXRAND(&seed) % (unsigned)size);
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)size);
+        unsigned char shade = (unsigned char)(88 + APP_GFXRAND(&seed) % 70);
+        ImageDrawPixel(&image, x, y, (Color){shade, shade, shade, 255});
+      }
+      break;
+    }
+    case WORLDMAPTEXTURE_ASPHALT:
+    {
+      image = GenImageColor(size, size, (Color){54, 54, 58, 255});
+      for(int i = 0; i < 4000; i++)
+      {
+        int x = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 2));
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 2));
+        unsigned char shade = (unsigned char)(84 + APP_GFXRAND(&seed) % 92);
+        ImageDrawRectangle(&image, x, y, 2, 2, (Color){shade, shade, shade, 255});
+      }
+      break;
+    }
+    case WORLDMAPTEXTURE_GRASS:
+    {
+      image = GenImageColor(size, size, (Color){84, 138, 60, 255});
+      for(int i = 0; i < 3000; i++)
+      {
+        int x = (int)(APP_GFXRAND(&seed) % (unsigned)size);
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)size);
+        Color blade = (APP_GFXRAND(&seed) % 2)
+          ? (Color){64, 112, 44, 255} : (Color){106, 164, 76, 255};
+        ImageDrawPixel(&image, x, y, blade);
+      }
+      for(int i = 0; i < 500; i++)
+      {
+        int x = (int)(APP_GFXRAND(&seed) % (unsigned)size);
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 4));
+        ImageDrawLineV(&image, (Vector2){(float)x, (float)y},
+                      (Vector2){(float)x, (float)(y + 3)}, (Color){116, 176, 84, 255});
+      }
+      break;
+    }
+    case WORLDMAPTEXTURE_GLASS:
+    {
+      image = GenImageColor(size, size, (Color){168, 204, 222, 255});
+      for(int k = -4; k < 9; k++)
+      {
+        ImageDrawLineV(&image, (Vector2){(float)(k * 48), (float)size},
+                      (Vector2){(float)(k * 48 + 128), 0.0f}, (Color){226, 242, 248, 255});
+        ImageDrawLineV(&image, (Vector2){(float)(k * 48 + 16), (float)size},
+                      (Vector2){(float)(k * 48 + 144), 0.0f}, (Color){196, 226, 238, 255});
+      }
+      break;
+    }
+    case WORLDMAPTEXTURE_METAL:
+    {
+      image = GenImageColor(size, size, (Color){148, 152, 158, 255});
+      for(int x = 0; x < size; x++)
+      {
+        unsigned char shade = (unsigned char)(136 + APP_GFXRAND(&seed) % 30);
+        ImageDrawLineV(&image, (Vector2){(float)x, 0.0f},
+                      (Vector2){(float)x, (float)size}, (Color){shade, shade, (unsigned char)(shade + 6), 255});
+      }
+      ImageDrawRectangle(&image, 0, 85, size, 3, (Color){104, 108, 114, 255});
+      ImageDrawRectangle(&image, 0, 170, size, 3, (Color){104, 108, 114, 255});
+      break;
+    }
+    default:
+      image = GenImageColor(size, size, WHITE);
+      break;
+  }
+  return image;
+}
+
+/* Builds the built-in textures and shaders once. Needs a
+   window (GL context), so it runs lazily from the first
+   model build inside APP_RUN. */
+static void APP_GFXENSURE(APP *v)
+{
+  if(v->gfxready)
+  {
+    return;
+  }
+  for(int i = 1; i < WORLDMAPTEXTURE_COUNT; i++)
+  {
+    Image image = APP_MAKETEXTURE(i);
+    v->gfxtextures[i] = LoadTextureFromImage(image);
+    UnloadImage(image);
+  }
+  v->gfxmetal = LoadShaderFromMemory(APP_GLSLVERT, APP_GLSLMETAL);
+  v->gfxemissive = LoadShaderFromMemory(APP_GLSLVERT, APP_GLSLEMISSIVE);
+  v->gfxwater = LoadShaderFromMemory(APP_GLSLVERT, APP_GLSLWATER);
+  v->gfxwatertime = GetShaderLocation(v->gfxwater, "time");
+  v->gfxmetalcamera = GetShaderLocation(v->gfxmetal, "cameraPosition");
+  v->gfxready = TRUE;
+  E("step 5: ingebouwde textures en shaders klaar");
+}
+
+static void APP_GFXFREE(APP *v)
+{
+  if(!v->gfxready)
+  {
+    return;
+  }
+  for(int i = 1; i < WORLDMAPTEXTURE_COUNT; i++)
+  {
+    UnloadTexture(v->gfxtextures[i]);
+    v->gfxtextures[i] = (Texture2D){0};
+  }
+  UnloadShader(v->gfxmetal);
+  UnloadShader(v->gfxemissive);
+  UnloadShader(v->gfxwater);
+  v->gfxready = FALSE;
+}
+
+static void APP_FREEMODELS(APP *v)
+{
+  if(v->blockmodels)
+  {
+    for(int i = 0; i < v->blockmodelcount; i++)
+    {
+      if(v->blockmodelused && v->blockmodelused[i])
+      {
+        UnloadModel(v->blockmodels[i]);
+      }
+    }
+    free(v->blockmodels);
+    v->blockmodels = NULL;
+  }
+  free(v->blockmodelused);
+  v->blockmodelused = NULL;
+  v->blockmodelcount = 0;
+}
+
+/* Builds one raylib Model per block of the current map.
+   The mesh arrays are COPIED into the model: the map keeps
+   its own (worldmap frees them), the model frees its
+   copies in UnloadModel, and neither side frees the
+   other's. */
+static void APP_BUILDMODELS(APP *v)
+{
+  APP_FREEMODELS(v);
+  if(!v->map || v->map->count == 0)
+  {
+    return;
+  }
+  APP_GFXENSURE(v);
+  v->blockmodels = (Model *)calloc((size_t)v->map->count, sizeof(Model));
+  v->blockmodelused = (BOOL *)calloc((size_t)v->map->count, sizeof(BOOL));
+  if(!v->blockmodels || !v->blockmodelused)
+  {
+    APP_FREEMODELS(v);
+    return;
+  }
+  v->blockmodelcount = v->map->count;
+
+  for(int i = 0; i < v->map->count; i++)
+  {
+    WORLDMAPBLOCK *block = &v->map->blocks[i];
+    if(!block->used)
+    {
+      continue;
+    }
+    Mesh mesh = {0};
+    BOOL built = FALSE;
+    if(block->type == WORLDMAPTYPE_BOX)
+    {
+      mesh = GenMeshCube(block->sx, block->sy, block->sz);
+      built = TRUE;
+    }
+    else if(block->type == WORLDMAPTYPE_SPHERE)
+    {
+      mesh = GenMeshSphere(block->sx, 16, 16);
+      built = TRUE;
+    }
+    else if(block->type == WORLDMAPTYPE_MESH)
+    {
+      mesh.vertexCount = block->vertexcount;
+      mesh.triangleCount = block->indexcount / 3;
+      mesh.vertices = (float *)malloc((size_t)block->vertexcount * 3 * sizeof(float));
+      mesh.texcoords = (float *)malloc((size_t)block->vertexcount * 2 * sizeof(float));
+      mesh.normals = (float *)malloc((size_t)block->vertexcount * 3 * sizeof(float));
+      mesh.indices = (unsigned short *)malloc((size_t)block->indexcount * sizeof(unsigned short));
+      if(mesh.vertices && mesh.texcoords && mesh.normals && mesh.indices)
+      {
+        memcpy(mesh.vertices, block->vertices, (size_t)block->vertexcount * 3 * sizeof(float));
+        memcpy(mesh.texcoords, block->uvs, (size_t)block->vertexcount * 2 * sizeof(float));
+        memcpy(mesh.normals, block->normals, (size_t)block->vertexcount * 3 * sizeof(float));
+        memcpy(mesh.indices, block->indices, (size_t)block->indexcount * sizeof(unsigned short));
+        built = TRUE;
+      }
+      else
+      {
+        free(mesh.vertices);
+        free(mesh.texcoords);
+        free(mesh.normals);
+        free(mesh.indices);
+        E("step 5: geen geheugen voor mesh '%s'", block->id);
+      }
+    }
+    if(!built)
+    {
+      continue;
+    }
+    Model model = LoadModelFromMesh(mesh);
+    if(block->texture != WORLDMAPTEXTURE_NONE)
+    {
+      SetMaterialTexture(&model.materials[0], MATERIAL_MAP_DIFFUSE, v->gfxtextures[block->texture]);
+    }
+    if(block->material == WORLDMAPMATERIAL_METAL)
+    {
+      model.materials[0].shader = v->gfxmetal;
+    }
+    else if(block->material == WORLDMAPMATERIAL_EMISSIVE)
+    {
+      model.materials[0].shader = v->gfxemissive;
+    }
+    else if(block->material == WORLDMAPMATERIAL_WATER)
+    {
+      model.materials[0].shader = v->gfxwater;
+    }
+    v->blockmodels[i] = model;
+    v->blockmodelused[i] = TRUE;
+  }
+}
+
 /* Step 3: fetch one world's map from the API and build
    the scene's data from it. World entry prefetches the
    configured world before the Axon connection; when the
@@ -430,6 +817,7 @@ static void APP_FETCHMAP(APP *v, long long worldid)
     SMARTSCRIPTS_DESTROY(v->scripts);
     v->scripts = NULL;
   }
+  APP_FREEMODELS(v);
   if(v->map)
   {
     WORLDMAP_DESTROY(v->map);
@@ -452,6 +840,7 @@ static void APP_FETCHMAP(APP *v, long long worldid)
     {
       v->mapfromapi = TRUE;
       v->scripts = SMARTSCRIPTS_CREATE(v->map);
+      APP_BUILDMODELS(v);
       snprintf(v->mapstatus, sizeof(v->mapstatus),
                "kaart: API - %d blokken (wereld %lld, versie %lld)",
                v->map->count, worldid, v->api->mapversion);
@@ -560,6 +949,7 @@ static void APP_LEAVEWORLD(APP *v)
     SMARTSCRIPTS_DESTROY(v->scripts);
     v->scripts = NULL;
   }
+  APP_FREEMODELS(v);
   if(v->map)
   {
     WORLDMAP_DESTROY(v->map);
@@ -633,6 +1023,8 @@ void APP_DESTROY(APP *v)
     SMARTSCRIPTS_DESTROY(v->scripts);
     v->scripts = NULL;
   }
+  APP_FREEMODELS(v);
+  APP_GFXFREE(v);
   if(v->map)
   {
     WORLDMAP_DESTROY(v->map);
@@ -1079,9 +1471,35 @@ static void APP_DRAWHOME(void)
    drives (the front door slides on its offset); colour is
    the block's current colour, which a script may have
    changed. Labels are drawn with the name labels after
-   EndMode3D, in APP_DRAWWORLD. */
+   EndMode3D, in APP_DRAWWORLD.
+   Step 5: each block draws through its own Model (built
+   in APP_BUILDMODELS), with the block's rotation around
+   its centre, its named texture as the material's
+   diffuse map and its named material's shader; the
+   block's colour tints the material, exactly the way
+   DrawModel's tint works - set as the diffuse colour,
+   then DrawMesh under the block's transform. Glass and
+   water draw with their own alpha (about 0.35 and 0.8),
+   whatever the map's colour alpha says. A block whose
+   model could not be built falls back to the plain
+   DrawCube/DrawSphere of steps 1-4; a mesh without a
+   model draws nothing. */
 static void APP_DRAWMAP(APP *v)
 {
+  if(v->gfxready)
+  {
+    float time = (float)GetTime();
+    if(v->gfxwatertime >= 0)
+    {
+      SetShaderValue(v->gfxwater, v->gfxwatertime, &time, SHADER_UNIFORM_FLOAT);
+    }
+    if(v->gfxmetalcamera >= 0)
+    {
+      float camera[3] = {v->px, v->py + 1.62f, v->pz};
+      SetShaderValue(v->gfxmetal, v->gfxmetalcamera, camera, SHADER_UNIFORM_VEC3);
+    }
+  }
+
   for(int i = 0; i < v->map->count; i++)
   {
     WORLDMAPBLOCK *block = &v->map->blocks[i];
@@ -1092,11 +1510,35 @@ static void APP_DRAWMAP(APP *v)
     Vector3 position = (Vector3){block->px + block->offx, block->py + block->offy, block->pz + block->offz};
     Color colour = (Color){(unsigned char)block->r, (unsigned char)block->g,
                            (unsigned char)block->b, (unsigned char)block->a};
+    if(block->material == WORLDMAPMATERIAL_GLASS)
+    {
+      colour.a = 89; /* about 0.35, the glass look */
+    }
+    else if(block->material == WORLDMAPMATERIAL_WATER && colour.a > 204)
+    {
+      colour.a = 204; /* about 0.8, the water look */
+    }
+
+    if(v->blockmodels && i < v->blockmodelcount && v->blockmodelused && v->blockmodelused[i])
+    {
+      Model *model = &v->blockmodels[i];
+      Matrix transform = MatrixMultiply(
+        MatrixTranslate(position.x, position.y, position.z),
+        MatrixRotateXYZ((Vector3){block->rotx * DEG2RAD, block->roty * DEG2RAD, block->rotz * DEG2RAD}));
+      for(int j = 0; j < model->meshCount; j++)
+      {
+        Material *material = &model->materials[model->meshMaterial[j]];
+        material->maps[MATERIAL_MAP_DIFFUSE].color = colour;
+        DrawMesh(model->meshes[j], *material, transform);
+      }
+      continue;
+    }
+
     if(block->type == WORLDMAPTYPE_SPHERE)
     {
       DrawSphere(position, block->sx, colour);
     }
-    else
+    else if(block->type == WORLDMAPTYPE_BOX)
     {
       DrawCube(position, block->sx, block->sy, block->sz, colour);
     }
@@ -1412,6 +1854,11 @@ void APP_RUN(APP *v)
       APP_PERFORMLOGIN(v);
     }
   }
+
+  /* Step 5's GL state goes down while the context is
+     still alive; APP_DESTROY's calls are only a backstop. */
+  APP_FREEMODELS(v);
+  APP_GFXFREE(v);
 
   CloseWindow();
 }
