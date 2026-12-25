@@ -20,7 +20,18 @@
  * useridissue flow behind it, and the issued userid becomes
  * the hello's second half. A config that still carries both
  * apikey and userid skips the login scene, as in step 1.
- * No avatars, no smart blocks, no world editing yet.
+ *
+ * Step 3 makes the world data: on entry the client prefetches
+ * the configured world's map from the API (mapget) and
+ * builds the scene from its objects; if Axon's WELCOME puts
+ * the player in another world (the account's worldid decides
+ * that, not the config), the landed world's map is fetched
+ * instead. Step 1's hardcoded house stays as the fallback
+ * for a world without a map.
+ * Step 4 slice 1 gives blocks with a `script` a small
+ * JavaScript life of their own (smartscript): colour,
+ * label, offset and events, under a hard per-call budget.
+ * No avatars, no world editing yet.
  */
 
 #include "config.h"
@@ -29,6 +40,8 @@
 #include "websocketclient.h"
 #include "apiclient.h"
 #include "audio.h"
+#include "worldmap.h"
+#include "smartscript.h"
 
 #define APP_MAXPEERS 64
 #define APP_MAXCHATLINES 10
@@ -68,6 +81,21 @@ typedef struct {
     AUDIO *audio;
     BOOL audiostarted;
     BOOL talking;               /* V is held and the mic is streaming */
+
+    /* step 3 + 4: the API client outlives the login scene
+       so world entry can mapget on its session (or on the
+       Api-Token alone, for the config fallback). map is the
+       world's objects as data; scripts their JavaScript.
+       Without a map from the API, map stays NULL and the
+       built-in house is drawn; mapstatus says which, on the
+       debug line. */
+    APICLIENT *api;
+    WORLDMAP *map;
+    SMARTSCRIPTS *scripts;
+    BOOL mapfromapi;
+    long long mapworldid;       /* the world the current map was fetched for; 0 = none yet */
+    BOOL maprefetchpending;     /* WELCOME landed elsewhere; APP_RUN refetches outside the callback */
+    char mapstatus[224];
 
     /* the world scene's Axon connection */
     WEBSOCKETCLIENT *client;

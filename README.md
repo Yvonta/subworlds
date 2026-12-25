@@ -1,4 +1,4 @@
-# Yvonta Subworlds — client, steps 1–2
+# Yvonta Subworlds — client, steps 1–4
 
 Dirk's own 3D world client in C, decided 2026-12-23 in the
 Subworlds design round: Subworlds gets its own project (Aura
@@ -255,12 +255,293 @@ config.
 5. Also check the old path still works: press `T`, type a
    line, Enter — Stefan answers typed chat as before.
 
+### Stap 2.1 — sentence bursts no longer lose their start
+
+Dirk, live on step 2: "hij slikt soms audio in, alsof de
+audio sneller wil dan kan" — a clone's answer sometimes
+lost pieces. The cause was on both sides of the wire:
+Axon synthesises clone speech **per sentence** and sends
+a finished sentence's PCM to listeners in one burst,
+while the client's per-speaker playback ring held only
+two seconds and dropped its oldest samples when full —
+so any sentence longer than ~2 s lost its beginning.
+The ring is now **12 seconds per speaker**
+(`AUDIO_PLAYBACKCAPACITY`), sized for sentence bursts;
+drop-oldest remains only as an emergency valve. A later
+alternative, deliberately not done here: pacing the TTS
+delivery at realtime inside Axon would fix this for
+every client at once, at the cost of changing the
+server all clients share.
+
+### Stap 2.2 — the playback buffer grows again
+
+Dirk, after step 2.1: the 12 seconds "mag wel groter
+nog". The ring is now **30 seconds per speaker** — a
+clone can speak a very long sentence indeed before the
+client would have to drop anything. Same mechanism,
+same emergency valve, just more room.
+
+## Stap 3 — the world as data (Dirk named 3 + 4, 2026-12-24)
+
+Step 1's family house was hardcoded in the client
+(`APP_DRAWHOME`). From this step the world is **data**:
+on entering a world the client first asks the API for
+that world's map and builds the scene from it. The
+hardcoded house stays in the tree as the fallback.
+
+### The API side: one new method, `mapget`
+
+The API already stored world maps (`mapversions`: a
+draft/published flow with geometry validation, built
+for Axon's presence geometry) and Axon already read
+them over REST — but no JSON-RPC method on `/appapi/v2`
+could hand a map to a client. Step 3 adds exactly one,
+in the API's own patterns:
+
+```
+mapget {worldid}            (optional: {version})
+  -> data {worldid, version, geometryhash, map}
+```
+
+`map` is the world's **published** map document (or the
+asked-for version), parsed back into a JSON object.
+Access follows the map code's existing read rule: the
+session's user with a role in the world, the Api-Token's
+maintainer with a role, or anyone for a public world.
+Codes: `1401` no/invalid Api-Token, `1001` no worldid,
+`1403` no access to this world, `1404` the world has no
+published map, `1500` the stored map is not valid JSON.
+The method lives in the API tree (`src/map.c`,
+`MAP_MAPGET`) and is covered live below.
+
+### The map format
+
+One JSON document per world version. The first half is
+the presence/audio geometry Axon already reads —
+`bounds`, `floors`, `rooms`, `walls`, `doors`, `spawns`
+— unchanged. Step 3 adds one key, **`objects`**: the
+scene itself, a list of blocks.
+
+```json
+{"id": "frontdoor", "type": "box",
+ "position": [0, 1.1, -3.5], "size": [1.2, 2.2, 0.18],
+ "colour": [146, 102, 64], "label": "deur",
+ "fields": {"slidespeed": 2},
+ "script": "function onApproach() { ... }"}
+```
+
+- `id` — the block's name in its world (unique per map).
+- `type` — `"box"` or `"sphere"`.
+- `position` — the block's centre, `[x, y, z]` in metres.
+- `size` — a box's full extents `[w, h, d]`; a sphere's
+  `[radius]`.
+- `colour` — `[r, g, b]` or `[r, g, b, a]`, 0–255.
+- `label` — optional text shown floating over the block.
+- `fields` — optional free-form object with the block's
+  own starting values (step 4's scripts read it).
+- `script` — optional JavaScript (step 4).
+
+The client's parser (`src/worldmap.c`) is forgiving per
+block on purpose: an entry with an unknown type or a
+missing required field is skipped and logged, never
+fatal — one future block cannot take a world down. Only
+a document that is not JSON at all fails as a whole.
+
+### The client side
+
+World entry now runs: keep the login scene's API client
+alive → **`mapget` prefetch for the configured
+`worldid`** → parse → build the scene from the blocks →
+connect to Axon as before. The world you actually land
+in is your API account's `worldid` (Axon's WELCOME says
+so), and **the landed world decides the map**: when the
+WELCOME names another world than the prefetch, the
+client fetches that world's map instead (one blocking
+call in the frame loop, never inside the receive
+callback) and logs the correction. So config `worldid`
+is only the prefetch guess and the Upworld doorway
+label — seed the world your account lands in (Stefan:
+2, Gandhi/Bram: 1), whatever the config says. The
+ground plane stays the client's. The debug line says
+where the map came from, and for which world:
+
+- `kaart: API - 14 blokken (wereld 2, versie 1)` — data,
+  for the world named.
+- `kaart: ingebouwd (API gaf geen kaart voor wereld 2)`
+  — fallback: step 1's built-in house, drawn exactly as
+  before. Any failure lands here (no map published for
+  that world, API unreachable, unparsable document); the
+  world still opens.
+
+Without a login (the config fallback with `apikey` +
+`userid` filled), the fetch runs on the Api-Token alone,
+which the API honours for the token maintainer's own
+worlds. The Upworld doorway keeps naming the configured
+`worldid`, as in step 1.
+
+### The seed: the family home as data
+
+`seed/familyhome-map.json` is the house of step 1
+expressed in the format above — the same floor slab,
+walls with the door gap, lintel, roof and two trees —
+plus the two smart blocks of step 4 below, and the
+matching Axon geometry (bounds, rooms, walls, doors,
+spawns) around them, so one document serves both Axon
+and the client. `seed/familyhome-map.sql` publishes it
+as version 1 of a world. To load it on your machine:
+
+```sh
+# 1. open seed/familyhome-map.sql and set the two lines
+#    at the top: @worldid (the world to give the map to)
+#    and @createdby (your maintainer's users.id)
+# 2. load it into the API's database:
+mariadb yvontaapi < seed/familyhome-map.sql
+```
+
+The SQL stores the document in the API's own canonical
+form (the same byte shape the API's publish flow writes),
+so its `geometryhash` matches what the API computes —
+the seed was verified here by publishing it through the
+API's validator and reading it back with `mapget`. The
+script is safe to re-run: it replaces version 1.
+
+## Stap 4 (schijf 1) — smart blocks
+
+A block with a `script` is a smart block (Afterlife
+design §3A). This first slice is **client-side
+presentation behaviour only**: the script gives its own
+block a small life — a clock that ticks, a door that
+opens — inside this client.
+
+### The engine
+
+**QuickJS** (the engine the design names: small,
+embeddable, with memory and interrupt controls), vendored
+under `third_party/quickjs/` the way raylib and miniaudio
+are vendored — release 2024-01-13, MIT licence, see
+`third_party/quickjs/LICENSE`. Every scripted block gets
+**its own runtime and context** when the map loads, so a
+script can only ever touch its own block. The contexts
+start bare: no file, network or system functions exist
+in them, and this module adds only the API below.
+
+### The script API
+
+Globals a script can call:
+
+- `getColour()` → `[r, g, b]`; `setColour(r, g, b)`
+- `getLabel()` → text; `setLabel(text)` — the floating
+  label over the block
+- `getPosition()` → `[x, y, z]`, the position in the map
+- `getOffset()` → `[x, y, z]`; `setOffset(x, y, z)` — a
+  visual offset from that position; this is how the door
+  slides (the map position itself never moves)
+- `now()` → the world clock: seconds since world entry
+- `log(text)` → the client's log, prefixed with the id
+- `fields` → the block's `fields` object from the map
+  (or `{}` when the block has none)
+
+Events a script may define; the host calls them:
+
+- `onTick(dt)` — every frame, `dt` in seconds
+- `onApproach()` — the player came within 2.5 m
+  (horizontal); fires once until he leaves again
+- `onLeave()` — the player left that range
+- `onUse()` — the player pressed `E` while near
+
+### The hard budget
+
+The 2026-12-23 decision, in client form: every script
+call runs under a **wall-clock budget of 100 ms**,
+enforced by QuickJS's interrupt handler, plus a 16 MB
+memory limit per runtime. A script that overruns —
+`while (true) {}` is the textbook case — is interrupted,
+**paused** (its block is never called again), and the
+pause plus the reason land in the log and on the debug
+line: `script gepauzeerd: blok runaway: ...`. A script
+that throws, or does not parse at all, is paused the
+same way. Nothing a script does can hang or crash the
+client; the frame loop and the other blocks carry on.
+(In the design the owner is also *notified*; in this
+client slice the log + debug line are that notice —
+server-side notification belongs with the later
+server-side slice.)
+
+### The two seed examples
+
+- **`wallclock`** — a small dark block on the front wall
+  whose label is the world time as `HH:MM:SS`, updated
+  every tick from `now()`.
+- **`frontdoor`** — the door as its own block filling
+  the front wall's door gap: it slides open
+  (`setOffset`) when the player approaches, closes when
+  he leaves, and `E` toggles it while he stands there.
+  Its slide speed is its `fields.slidespeed`.
+
+Both scripts are in the seed map, and both are in the
+test suite verbatim (see below).
+
+### Deliberately later (not in this slice)
+
+- **Server-side script execution** — scripts run in
+  this client only; Axon and the API never execute them.
+- **Smart objects as Axon participants** — the design's
+  `object` participant type (an object that can speak
+  and hear) is not built; blocks here have no voice.
+- **In-world editing** of blocks and scripts — maps
+  still change through the API's draft/publish flow.
+- **Objects reshaping or reprogramming themselves** —
+  a script here can only restyle its own block (colour,
+  label, offset), never its shape or its own code.
+- Scripts reacting to anyone but the local player, and
+  state shared between blocks.
+
+### Live test for steps 3 + 4 (Dirk's machine)
+
+1. Start the local stack: API (17901), Axon (17903),
+   Cortex, and the Brains of whoever lives in the world
+   you will enter (Stefan in world 2, or Gandhi/Bram in
+   world 1).
+2. Load the seed map for that world: edit the two lines
+   at the top of `seed/familyhome-map.sql` (`@worldid`,
+   `@createdby`) and run
+   `mariadb yvontaapi < seed/familyhome-map.sql`.
+3. Build and start the client as usual; log in (or use
+   the config fallback) and enter the world. The debug
+   line should read `kaart: API - 14 blokken (wereld N,
+   versie 1)` with N the world you landed in — and the
+   house you see is the same house as step 1, but now it
+   **arrived as data**. If the config's `worldid` names
+   another world, that is fine now: the log shows
+   `map: kaart was opgehaald voor wereld X, maar Axon
+   zette je in wereld N - kaart opnieuw ophalen voor
+   wereld N` and the landed world's map replaces the
+   prefetched one.
+4. Look at the small dark block on the front wall, right
+   of the door: its label is the **world clock**,
+   ticking `HH:MM:SS` up from when you entered.
+5. Walk at the **front door**: it slides open as you
+   approach and closes behind you. Stand in front of it
+   and press `E` — it toggles.
+6. Talk to the resident as in step 2 (hold `V`) — voice,
+   chat and movement are untouched by the map work.
+7. The budget test: in the map data, temporarily give
+   any block a runaway script — e.g. set the tree ball's
+   `script` to
+   `function onTick(dt) { while (true) {} }`
+   (edit the seed JSON, re-run the SQL) — then re-enter
+   the world. The client must **not** hang: that block's
+   script is paused, the debug line shows
+   `script gepauzeerd: blok treeball1: ...`, the clock
+   keeps ticking and the door still opens. Remove the
+   script and re-run the SQL to restore the seed.
+
 ## What this is not yet
 
-No avatars or GLB, no smart blocks or JavaScript, no
-world editing, no maps from the API, one world choice in
-the Upworld. All of that is later steps, in the order
-Dirk names them.
+No avatars or GLB, no world editing, one world choice
+in the Upworld. Smart blocks are slice 1 (see stap 4
+above for what is deliberately later). All of that is
+later steps, in the order Dirk names them.
 
 ## Build and run (Dirk's machine)
 
@@ -281,6 +562,15 @@ chmod 600 subworlds.conf     # fill in apikey (app token);
 
 ASan variant, the way the sibling projects do it:
 `-DSUBWORLDS_ASAN=ON` on the cmake line.
+
+If linking complains about a static libcurl in /usr/local
+("DSO missing from command line", e.g. `SSL_set_session`):
+the build resolves libcurl through pkg-config, which adds
+the static archive's own dependency list (OpenSSL and
+friends) to the link line — or force the system shared
+library instead with
+`-DCURL_LIBRARY=/usr/lib/x86_64-linux-gnu/libcurl.so` on
+the cmake line.
 
 Config loading is the shared Yvonta way: built-in defaults →
 `key=value` file via `--config` (fallback `SUBWORLDS_CONFIG`,
@@ -303,6 +593,24 @@ demo found.
   (login → session cookie → useridissue) over libcurl,
   with the response parsing separated from the transport
   so the tests can pin it to the API's real shapes.
+  Step 3 added `mapget` (with a 4 MB response ceiling of
+  its own; the other methods keep the 64 KB one) and kept
+  the client alive past the login scene, so world entry
+  fetches the map on the login's session.
+- `src/worldmap.c/.h` — new in step 3: the map document
+  parser — the `objects` array into blocks (type,
+  position, size, colour, label, fields, script), with
+  per-block skip-on-error.
+- `src/smartscript.c/.h` — new in step 4: one QuickJS
+  runtime per scripted block; the script API (colour,
+  label, position, offset, `now()`, `log()`, `fields`),
+  the events (tick/approach/leave/use), and the hard
+  per-call budget that pauses an overrunning script.
+- `third_party/quickjs/` — the vendored QuickJS engine
+  (2024-01-13, MIT — see its `LICENSE` there).
+- `seed/familyhome-map.json` / `seed/familyhome-map.sql` —
+  the family home as data (step 3): the map document and
+  the SQL that publishes it as a world's version 1.
 - `src/audio.c/.h` — new in step 2: the miniaudio wrapper —
   duplex device, push-to-talk capture ring, per-speaker
   jitter-buffered playback. The device-free core is what
@@ -339,7 +647,7 @@ lowercase config keys without underscores.
 
 ## Verified here (build VM, no raylib, no display)
 
-- `tests/test_protocol.c`: **87/87 checks pass**, in a plain
+- `tests/test_protocol.c`: **146/146 checks pass**, in a plain
   build and in an ASan/UBSan build — wire sizes (BUSPACKAGE
   4112, HELLO 256 with userid at offset 128, MOVEINPUT 16,
   MOVESTATE 32, speaker header 8), Axon-shaped
@@ -356,11 +664,46 @@ lowercase config keys without underscores.
   two-speaker mixing with clamping, ENDSTREAM clearing;
   and the login parsers against the API source's exact
   shapes — login success, login 1401, useridissue success,
-  useridissue 1403.
-- All thirteen client sources compile with
+  useridissue 1403. Step 2.1 added the sentence-burst
+  regression (a 3 s burst plays from its first sample).
+  Steps 3+4 added: the map parser (a valid map with box,
+  sphere and smart block; a map without objects; malformed
+  JSON; an unknown block type skipped); the `mapget`
+  answer parser (success with version, and the 1404
+  shape); the **script budget** — a `while (true) {}`
+  script is interrupted and paused while a well-behaved
+  script in the same world keeps ticking, and the tick
+  returns promptly; a throwing script and an unparsable
+  script, paused the same way; and the two seed scripts
+  **verbatim** — the clock's label follows the stub world
+  clock as `HH:MM:SS`, the door slides open on approach,
+  toggles on `E`, and closes on leave — plus the rest of
+  the script API (position, colour round-trip, `now()`,
+  `log()`).
+- All fifteen client sources compile with
   `gcc -std=c11 -Wall -Wextra` against the stub raylib header
   and the real libwebsockets/cJSON headers: **zero
-  warnings** (miniaudio's implementation unit included).
+  warnings** (miniaudio's implementation unit included;
+  the vendored QuickJS sources build with `-w`, as
+  third-party code — and under ASan but not UBSan, whose
+  nonnull-argument checks upstream QuickJS trips).
+- The CMake build itself was exercised here with a stub
+  raylib config package (the VM has no raylib): configure
+  plus the `test_protocol` target build and run, plain
+  and `-DSUBWORLDS_ASAN=ON` — 146/146 both ways.
+- The API side was verified live here too: the API's own
+  suite still passes **18/18** with `mapget` built in,
+  and a smoke run against the real API + a real database
+  published the seed through the API's own validator and
+  read it back: `mapget` returns the whole document
+  (Axon geometry + 14 objects, both smart blocks intact),
+  the token-only read works for the owner's token, and
+  the error shapes are `1404` (no map), `1401` (no
+  token), `1403` (a stranger's token), `1001` (no
+  worldid). The real `mapget` answer was then fed through
+  the client's own parser and script engine: 14 blocks,
+  the clock labels `00:00:01` after one ticked second,
+  and the door's offset reaches −1.15 on approach.
 
 ## Only Dirk's machine can prove
 
@@ -379,8 +722,19 @@ lowercase config keys without underscores.
   typed chat still working beside it. The parsers, the
   PCM framing and the audio rings are proven headlessly
   here; the devices and the conversation are not.
+- **Steps 3+4's live parts** (see the live test above):
+  the seed loading into Dirk's real API database, the
+  house arriving from data on his screen, the clock
+  block's label rendering and ticking, the door sliding
+  in the real window, and the runaway-script pause
+  showing on the real debug line. The fetch, the parse,
+  the scripts and the budget are proven here against the
+  real API and the real client code; the rendering and
+  the feel are his screen's to judge. Also open: whether
+  step 2.2's 30-second playback ring ends the swallowed
+  audio for good with Stefan's long sentences.
 
-## Known step-1/2 limits (not defects)
+## Known limits (not defects)
 
 - **Names of people already present.** Axon tells a joiner
   who arrives later, not who was already there (the
@@ -392,16 +746,25 @@ lowercase config keys without underscores.
   position; the client integrates the same intent with
   Axon's own numbers (walk 1.6, run 4.5 m/s) so the camera
   moves without waiting for the server. Walls do not stop
-  you yet — Axon with a loaded map will correct the server
-  side; step 1 loads no map.
-- The `worldid` config key labels the Upworld doorway only.
-  The world you land in is your API account's `worldid`, as
-  with every Axon client.
+  you yet — Axon with a loaded map corrects the server
+  side; the client's own map (step 3) is for the scene
+  and the smart blocks, not for collision.
+- The `worldid` config key labels the Upworld doorway and
+  names the map prefetch only. The world you land in is
+  your API account's `worldid`, as with every Axon client,
+  and the landed world's map is the one drawn (a mismatch
+  refetches once, after the WELCOME).
 - **Login is one blocking call.** Pressing Enter draws the
   "Inloggen..." frame first, then the window waits for the
   API's answer (15 s timeout worst case, a second or two
   locally). Simple and honest for a local stack; a network
   thread is a later step's luxury.
+- **The map fetch is a blocking call too** (step 3): the
+  same shape as login — entering a world waits for the
+  `mapget` answer (or its timeout) before the Axon
+  connection starts. Locally it is a second or less; a
+  failed fetch never blocks the world itself, it just
+  lands on the built-in house.
 - **The login session is not logged out on exit.** The
   sessionid simply dies with the process memory, like
   EgoLink's client; the API session remains until it

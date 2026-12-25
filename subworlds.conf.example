@@ -34,7 +34,7 @@ apikey=
 # userid Axon refuses the hello (409).
 userid=
 
-# The world the Upworld doorway points at (a label; the
-# world you actually land in is your API account's worldid,
-# as with every Axon client).
+# The world the Upworld doorway points at (a label and the
+# map prefetch guess; the world you actually land in - and
+# whose map is drawn - is your API account's worldid).
 worldid=1

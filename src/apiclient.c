@@ -8,11 +8,15 @@
 #include <cjson/cJSON.h>
 
 #define APICLIENT_MAXRESPONSE 65536
+/* A map document may run to the API's own 2 MB geometry
+   limit, scripts included; the envelope around it is small. */
+#define APICLIENT_MAXMAPRESPONSE 4194304
 
 typedef struct {
     char *data;
     size_t len;
     size_t cap;
+    size_t max;
 } APICLIENTRESPONSE;
 
 static void APICLIENT_CLEAR(APICLIENT *v)
@@ -182,7 +186,8 @@ static size_t APICLIENT_WRITECALLBACK(void *contents, size_t size, size_t nmemb,
 {
   APICLIENTRESPONSE *response = (APICLIENTRESPONSE *)user;
   size_t bytes = size * nmemb;
-  if(response->len + bytes > APICLIENT_MAXRESPONSE)
+  size_t max = response->max ? response->max : APICLIENT_MAXRESPONSE;
+  if(response->len + bytes > max)
   {
     return 0;
   }
@@ -203,10 +208,11 @@ static size_t APICLIENT_WRITECALLBACK(void *contents, size_t size, size_t nmemb,
   return bytes;
 }
 
-/* One JSON-RPC POST. The request and response both carry
-   credentials at different steps, so neither is ever
-   logged; the request buffer is wiped before it is freed. */
-static char *APICLIENT_POST(APICLIENT *v, const char *method, cJSON *params)
+/* One JSON-RPC POST with a caller-chosen response cap.
+   The request and response both carry credentials at
+   different steps, so neither is ever logged; the request
+   buffer is wiped before it is freed. */
+static char *APICLIENT_POSTSIZED(APICLIENT *v, const char *method, cJSON *params, size_t maxresponse)
 {
   cJSON *request = cJSON_CreateObject();
   if(!request)
@@ -226,6 +232,7 @@ static char *APICLIENT_POST(APICLIENT *v, const char *method, cJSON *params)
 
   APICLIENTRESPONSE response;
   memset(&response, 0, sizeof(response));
+  response.max = maxresponse;
   char *answer = NULL;
 
   CURL *curl = curl_easy_init();
@@ -286,6 +293,11 @@ static char *APICLIENT_POST(APICLIENT *v, const char *method, cJSON *params)
     free(response.data);
   }
   return answer;
+}
+
+static char *APICLIENT_POST(APICLIENT *v, const char *method, cJSON *params)
+{
+  return APICLIENT_POSTSIZED(v, method, params, APICLIENT_MAXRESPONSE);
 }
 
 APICLIENT *APICLIENT_CREATE(const char *apibaseurl, const char *apikey)
@@ -389,4 +401,80 @@ BOOL APICLIENT_LOGIN(APICLIENT *v, const char *email, const char *password)
   memset(issueanswer, 0, strlen(issueanswer));
   free(issueanswer);
   return issueok;
+}
+
+BOOL APICLIENT_PARSEMAPRESPONSE(APICLIENT *v, const char *json, char **mapjson)
+{
+  if(!v || !json || !mapjson)
+  {
+    return FALSE;
+  }
+  *mapjson = NULL;
+  v->stage = APICLIENT_STAGEMAPGET;
+
+  cJSON *root = cJSON_Parse(json);
+  if(!root)
+  {
+    APICLIENT_SETERROR(v, -1, "API answer could not be read");
+    return FALSE;
+  }
+
+  BOOL ok = FALSE;
+  cJSON *data = APICLIENT_RESULTDATA(v, root);
+  if(data)
+  {
+    cJSON *map = cJSON_GetObjectItemCaseSensitive(data, "map");
+    cJSON *version = cJSON_GetObjectItemCaseSensitive(data, "version");
+    if(map && cJSON_IsObject(map))
+    {
+      *mapjson = cJSON_PrintUnformatted(map);
+      if(*mapjson)
+      {
+        v->mapversion = version && cJSON_IsNumber(version) ? (long long)version->valuedouble : 0;
+        ok = TRUE;
+      }
+      else
+      {
+        APICLIENT_SETERROR(v, -1, "API map answer could not be read");
+      }
+    }
+    else
+    {
+      APICLIENT_SETERROR(v, -1, "API map answer has no map");
+    }
+  }
+
+  cJSON_Delete(root);
+  return ok;
+}
+
+BOOL APICLIENT_MAPGET(APICLIENT *v, long long worldid, char **mapjson)
+{
+  if(!v || !mapjson)
+  {
+    return FALSE;
+  }
+  *mapjson = NULL;
+  v->stage = APICLIENT_STAGEMAPGET;
+
+  cJSON *params = cJSON_CreateObject();
+  if(!params)
+  {
+    APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+    return FALSE;
+  }
+  cJSON_AddNumberToObject(params, "worldid", (double)worldid);
+  char *answer = APICLIENT_POSTSIZED(v, "mapget", params, APICLIENT_MAXMAPRESPONSE);
+  if(!answer)
+  {
+    if(v->code == 0)
+    {
+      APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+    }
+    v->stage = APICLIENT_STAGEMAPGET;
+    return FALSE;
+  }
+  BOOL ok = APICLIENT_PARSEMAPRESPONSE(v, answer, mapjson);
+  free(answer);
+  return ok;
 }

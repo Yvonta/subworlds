@@ -8,7 +8,14 @@
 #include "miniaudio.h"
 
 #define AUDIO_CAPTURECAPACITY AUDIO_SAMPLERATE /* one second */
-#define AUDIO_PLAYBACKCAPACITY (AUDIO_SAMPLERATE * 2) /* two seconds per speaker */
+/* Thirty seconds per speaker (Dirk, step 2.2: the twelve
+   of step 2.1 "mag wel groter nog"): Axon synthesises clone
+   speech per sentence and delivers a whole sentence's PCM
+   in one burst, so the ring must hold a full sentence, not
+   a realtime trickle - and a talkative clone sends several.
+   Drop-oldest in the ring below is only the emergency valve
+   for what even this cannot hold. */
+#define AUDIO_PLAYBACKCAPACITY (AUDIO_SAMPLERATE * 30)
 #define AUDIO_JITTERSAMPLES 960 /* 60 ms before a speaker starts sounding */
 
 typedef struct {
@@ -43,8 +50,9 @@ static void AUDIO_RINGPUSH(int16_t *ring, int capacity, int *read, int *write, i
   {
     if(*count >= capacity)
     {
-      /* A full ring drops its oldest sample: live voice
-         that arrives too late to play is worse than a gap. */
+      /* Emergency valve only: a full ring drops its oldest
+         sample. The capacities are sized so this does not
+         happen in normal play (see AUDIO_PLAYBACKCAPACITY). */
       *read = (*read + 1) % capacity;
       (*count)--;
     }

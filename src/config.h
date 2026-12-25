@@ -29,7 +29,7 @@ typedef struct {
     char apibaseurl[512]; /* Yvonta API base URL; /appapi/v2 is appended */
     char apikey[512];   /* application Api-Token for API calls and the Axon hello */
     char userid[512];   /* fallback userid login token; normally issued after login */
-    long long worldid;  /* the world the Upworld choice points at (label only - the world a player lands in is the API account's worldid, as with every Axon client) */
+    long long worldid;  /* the world the Upworld choice points at (doorway label + map prefetch only - the world a player lands in, and whose map is drawn, is the API account's worldid) */
 } CONFIG;
 
 /* Reads the file at path (may be NULL or missing), then the

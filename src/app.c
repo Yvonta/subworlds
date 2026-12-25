@@ -154,6 +154,16 @@ static void APP_ONRECEIVE(struct lws *wsi, BUSPACKAGE *bp)
         snprintf(v->status, sizeof(v->status), "Welkom in wereld %lld, %s.", welcome.worldid, welcome.name);
         E("welcome: participant %u in world %lld (speak %d, move %d, tick %d)",
           welcome.participant, welcome.worldid, welcome.canspeak, welcome.canmove, v->tickrate);
+        /* The landed world decides the map, not the config:
+           the prefetch used config->worldid, so a WELCOME
+           for another world means the scene shows the wrong
+           world's blocks. Only flag it here - the blocking
+           mapget runs in APP_RUN's frame loop, never inside
+           this receive callback. */
+        if(welcome.worldid > 0 && welcome.worldid != v->mapworldid)
+        {
+          v->maprefetchpending = TRUE;
+        }
       }
       break;
     }
@@ -400,6 +410,66 @@ static void APP_STOPTALK(APP *v, BOOL sendend)
   v->talking = FALSE;
 }
 
+/* Step 3: fetch one world's map from the API and build
+   the scene's data from it. World entry prefetches the
+   configured world before the Axon connection; when the
+   WELCOME then lands the player in another world, APP_RUN
+   calls this again for that world. Runs on the API
+   client's session when there is one (after login) or on
+   the Api-Token alone (the config fallback - the API lets
+   the token's maintainer read his own worlds' maps). Any
+   failure leaves v->map NULL, and the world scene draws
+   step 1's built-in house instead; mapstatus carries the
+   outcome - and the world actually fetched - to the debug
+   line. mapworldid records the attempt either way, so a
+   failed refetch is not retried every frame. */
+static void APP_FETCHMAP(APP *v, long long worldid)
+{
+  if(v->scripts)
+  {
+    SMARTSCRIPTS_DESTROY(v->scripts);
+    v->scripts = NULL;
+  }
+  if(v->map)
+  {
+    WORLDMAP_DESTROY(v->map);
+    v->map = NULL;
+  }
+  v->mapfromapi = FALSE;
+  v->mapworldid = worldid;
+
+  if(!v->api)
+  {
+    v->api = APICLIENT_CREATE(v->config->apibaseurl, v->config->apikey);
+  }
+  char *mapjson = NULL;
+  if(v->api && APICLIENT_MAPGET(v->api, worldid, &mapjson))
+  {
+    v->map = WORLDMAP_PARSE(mapjson);
+    free(mapjson);
+    mapjson = NULL;
+    if(v->map)
+    {
+      v->mapfromapi = TRUE;
+      v->scripts = SMARTSCRIPTS_CREATE(v->map);
+      snprintf(v->mapstatus, sizeof(v->mapstatus),
+               "kaart: API - %d blokken (wereld %lld, versie %lld)",
+               v->map->count, worldid, v->api->mapversion);
+      E("map: wereld %lld versie %lld geladen, %d blokken",
+        worldid, v->api->mapversion, v->map->count);
+      return;
+    }
+    E("map: wereld %lld gaf een kaart die niet te lezen was - ingebouwde kaart", worldid);
+  }
+  else if(v->api)
+  {
+    E("mapget wereld %lld: code %d (%s) - ingebouwde kaart",
+      worldid, v->api->code, v->api->message);
+  }
+  snprintf(v->mapstatus, sizeof(v->mapstatus),
+           "kaart: ingebouwd (API gaf geen kaart voor wereld %lld)", worldid);
+}
+
 static void APP_ENTERWORLD(APP *v)
 {
   if(!v->config->apikey[0] || !v->hellouserid[0])
@@ -408,6 +478,13 @@ static void APP_ENTERWORLD(APP *v)
              "Er zijn geen inloggegevens voor de hello - log eerst in, of zet apikey en userid in subworlds.conf.");
     return;
   }
+
+  /* Prefetch the configured world (the fast path when the
+     account lands there too); a WELCOME for another world
+     flags a refetch for the landed world in APP_RUN. */
+  v->maprefetchpending = FALSE;
+  v->mapworldid = 0;
+  APP_FETCHMAP(v, v->config->worldid);
 
   int port = 80;
   int usessl = 0;
@@ -478,6 +555,20 @@ static void APP_ENTERWORLD(APP *v)
 static void APP_LEAVEWORLD(APP *v)
 {
   APP_STOPTALK(v, TRUE);
+  if(v->scripts)
+  {
+    SMARTSCRIPTS_DESTROY(v->scripts);
+    v->scripts = NULL;
+  }
+  if(v->map)
+  {
+    WORLDMAP_DESTROY(v->map);
+    v->map = NULL;
+  }
+  v->mapfromapi = FALSE;
+  v->mapworldid = 0;
+  v->maprefetchpending = FALSE;
+  snprintf(v->mapstatus, sizeof(v->mapstatus), "kaart: ingebouwd (nog niet opgehaald)");
   if(v->audio)
   {
     AUDIO_CLEARPLAYBACK(v->audio);
@@ -521,6 +612,7 @@ APP *APP_CREATE(CONFIG *config)
     v->scene = APP_SCENELOGIN;
     snprintf(v->loginstatus, sizeof(v->loginstatus), "Log in met je gewone gebruikersaccount.");
   }
+  snprintf(v->mapstatus, sizeof(v->mapstatus), "kaart: ingebouwd (nog niet opgehaald)");
   appcurrent = v;
   return v;
 }
@@ -535,6 +627,21 @@ void APP_DESTROY(APP *v)
   {
     WEBSOCKETCLIENT_DESTROY(v->client);
     v->client = NULL;
+  }
+  if(v->scripts)
+  {
+    SMARTSCRIPTS_DESTROY(v->scripts);
+    v->scripts = NULL;
+  }
+  if(v->map)
+  {
+    WORLDMAP_DESTROY(v->map);
+    v->map = NULL;
+  }
+  if(v->api)
+  {
+    APICLIENT_DESTROY(v->api);
+    v->api = NULL;
   }
   if(v->audio)
   {
@@ -559,7 +666,16 @@ void APP_DESTROY(APP *v)
    from the form is logged. */
 static void APP_PERFORMLOGIN(APP *v)
 {
+  /* The client is kept on the app (v->api), not destroyed:
+     its session is what world entry later mapgets with.
+     APP_DESTROY wipes and frees it. */
+  if(v->api)
+  {
+    APICLIENT_DESTROY(v->api);
+    v->api = NULL;
+  }
   APICLIENT *api = APICLIENT_CREATE(v->config->apibaseurl, v->config->apikey);
+  v->api = api;
   if(!api)
   {
     snprintf(v->loginstatus, sizeof(v->loginstatus), "Inloggen mislukt: geen geheugen voor de API-client.");
@@ -604,8 +720,6 @@ static void APP_PERFORMLOGIN(APP *v)
     snprintf(v->loginstatus, sizeof(v->loginstatus),
              "Inloggen mislukt: %.170s (code %d).", api->message, api->code);
   }
-
-  APICLIENT_DESTROY(api);
 }
 
 static void APP_UPDATELOGIN(APP *v)
@@ -833,6 +947,13 @@ static void APP_UPDATEWORLDINPUT(APP *v, float dt)
     APP_STOPTALK(v, TRUE);
   }
 
+  /* Step 4: E uses the nearest smart block - the front
+     door toggles on it, next to opening on approach. */
+  if(v->scripts && IsKeyPressed(KEY_E))
+  {
+    SMARTSCRIPTS_USE(v->scripts, v->px, v->py, v->pz);
+  }
+
   v->inputx = 0;
   v->inputz = 0;
   if(IsKeyDown(KEY_W)) v->inputz += 1;
@@ -953,6 +1074,35 @@ static void APP_DRAWHOME(void)
   DrawSphere((Vector3){10.0f, 3.2f, -14.0f}, 1.6f, DARKGREEN);
 }
 
+/* Step 3: the world as data. Every block of the API map
+   is drawn at its map position plus the offset its script
+   drives (the front door slides on its offset); colour is
+   the block's current colour, which a script may have
+   changed. Labels are drawn with the name labels after
+   EndMode3D, in APP_DRAWWORLD. */
+static void APP_DRAWMAP(APP *v)
+{
+  for(int i = 0; i < v->map->count; i++)
+  {
+    WORLDMAPBLOCK *block = &v->map->blocks[i];
+    if(!block->used)
+    {
+      continue;
+    }
+    Vector3 position = (Vector3){block->px + block->offx, block->py + block->offy, block->pz + block->offz};
+    Color colour = (Color){(unsigned char)block->r, (unsigned char)block->g,
+                           (unsigned char)block->b, (unsigned char)block->a};
+    if(block->type == WORLDMAPTYPE_SPHERE)
+    {
+      DrawSphere(position, block->sx, colour);
+    }
+    else
+    {
+      DrawCube(position, block->sx, block->sy, block->sz, colour);
+    }
+  }
+}
+
 static void APP_DRAWWORLD(APP *v)
 {
   float cosheading = cosf(v->pitch);
@@ -969,7 +1119,14 @@ static void APP_DRAWWORLD(APP *v)
 
   DrawPlane((Vector3){0.0f, 0.0f, 0.0f}, (Vector2){80.0f, 80.0f}, (Color){110, 170, 90, 255});
   DrawGrid(80, 1.0f);
-  APP_DRAWHOME();
+  if(v->map)
+  {
+    APP_DRAWMAP(v);
+  }
+  else
+  {
+    APP_DRAWHOME();
+  }
 
   for(int i = 0; i < APP_MAXPEERS; i++)
   {
@@ -1009,6 +1166,26 @@ static void APP_DRAWWORLD(APP *v)
              peer->speaking ? GOLD : RAYWHITE);
   }
 
+  /* block labels (step 3/4): a clock's ticking time, a
+     door's name - whatever the map or the block's script
+     last set, floating over the block */
+  if(v->map)
+  {
+    for(int i = 0; i < v->map->count; i++)
+    {
+      WORLDMAPBLOCK *block = &v->map->blocks[i];
+      if(!block->used || !block->haslabel || !block->label[0])
+      {
+        continue;
+      }
+      Vector3 top = (Vector3){block->px + block->offx,
+                              block->py + block->offy + block->sy / 2.0f + 0.35f,
+                              block->pz + block->offz};
+      Vector2 pos = GetWorldToScreen(top, camera);
+      DrawText(block->label, (int)pos.x - MeasureText(block->label, 18) / 2, (int)pos.y, 18, RAYWHITE);
+    }
+  }
+
   /* status line, top-left */
   if(!v->welcomed)
   {
@@ -1027,14 +1204,21 @@ static void APP_DRAWWORLD(APP *v)
   /* step 1.1 debug line: frame rate, what the network
      service cost this frame and at its worst, what Axon
      sent in the last full second, and how often the
-     connection has dropped since entering */
+     connection has dropped since entering. Step 3 adds
+     where the map came from; step 4 adds a paused script
+     and its reason, when one tripped its budget. */
   {
-    char debug[320];
+    char debug[1024];
+    char paused[300] = "";
+    if(v->scripts && v->scripts->pausedcount > 0)
+    {
+      snprintf(paused, sizeof(paused), " - script gepauzeerd: %.240s", v->scripts->lasterror);
+    }
     snprintf(debug, sizeof(debug),
-             "FPS %d - service %.1f ms (max %.1f ms) - pakketten/s: controle %d, beweging %d, chat %d, pcm %d, overig %d - verbinding verbroken: %dx",
+             "FPS %d - service %.1f ms (max %.1f ms) - pakketten/s: controle %d, beweging %d, chat %d, pcm %d, overig %d - verbinding verbroken: %dx - %.200s%s",
              GetFPS(), v->servicelastms, v->servicemaxms,
              v->showncontrol, v->shownmovement, v->shownchat, v->shownpcm, v->shownother,
-             v->disconnects);
+             v->disconnects, v->mapstatus, paused);
     DrawText(debug, 16, 42, 16, DARKGRAY);
     if(v->client && !WEBSOCKETCLIENT_ISCONNECTED(v->client))
     {
@@ -1069,7 +1253,7 @@ static void APP_DRAWWORLD(APP *v)
   }
   else
   {
-    DrawText("WASD bewegen - muis kijken - Shift rennen - V praten (houden) - T chatten - Esc terug",
+    DrawText("WASD bewegen - muis kijken - Shift rennen - V praten (houden) - E gebruiken - T chatten - Esc terug",
              16, GetScreenHeight() - 30, 16, DARKGRAY);
   }
 }
@@ -1148,6 +1332,31 @@ void APP_RUN(APP *v)
         v->countother = 0;
         v->countwindow = 0;
       }
+    }
+
+    /* The landed world's map, when the prefetch guessed
+       wrong: WELCOME only set the flag (inside the receive
+       callback, where a blocking HTTP call does not
+       belong); the refetch itself runs here, once, outside
+       WEBSOCKETCLIENT_SERVICE and before anything draws. */
+    if(v->scene == APP_SCENEWORLD && v->maprefetchpending)
+    {
+      v->maprefetchpending = FALSE;
+      if(v->worldid > 0 && v->worldid != v->mapworldid)
+      {
+        E("map: kaart was opgehaald voor wereld %lld, maar Axon zette je in wereld %lld - kaart opnieuw ophalen voor wereld %lld",
+          v->mapworldid, v->worldid, v->worldid);
+        APP_FETCHMAP(v, v->worldid);
+      }
+    }
+
+    /* Step 4: the world's scripts tick with the world -
+       the clock keeps its time and the door its slide even
+       while the chat is open, so this sits outside the
+       input/chat split below. */
+    if(v->scene == APP_SCENEWORLD && v->scripts)
+    {
+      SMARTSCRIPTS_TICK(v->scripts, dt, v->px, v->py, v->pz);
     }
 
     if(v->scene == APP_SCENELOGIN)
