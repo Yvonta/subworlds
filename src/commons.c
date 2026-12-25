@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 #include <math.h>
 
@@ -69,4 +70,33 @@ const char *COMMONS_GETENVIROMENTOR(const char *name, const char *default_value)
 {
     const char *value = getenv(name);
     return (value != NULL) ? value : default_value;
+}
+
+BOOL COMMONS_POINTINFRONT(float camerapx, float camerapy, float camerapz,
+                          float targetx, float targety, float targetz,
+                          float pointx, float pointy, float pointz)
+{
+    float forwardx = targetx - camerapx;
+    float forwardy = targety - camerapy;
+    float forwardz = targetz - camerapz;
+    float toanchorx = pointx - camerapx;
+    float toanchory = pointy - camerapy;
+    float toanchorz = pointz - camerapz;
+    float dot = forwardx * toanchorx + forwardy * toanchory + forwardz * toanchorz;
+    return (dot > 0.0f) ? TRUE : FALSE;
+}
+
+unsigned char *COMMONS_MESHCOLOURS(int vertexcount)
+{
+    if(vertexcount <= 0)
+    {
+        return NULL;
+    }
+    unsigned char *colours = (unsigned char *)malloc((size_t)vertexcount * 4u);
+    if(!colours)
+    {
+        return NULL;
+    }
+    memset(colours, 0xff, (size_t)vertexcount * 4u);
+    return colours;
 }

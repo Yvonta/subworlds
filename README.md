@@ -715,6 +715,112 @@ across versions): zero warnings, and no other
 signature mismatch anywhere. Suite still 198/198,
 plain and ASan/UBSan.
 
+### Stap 5.2 — labels behind the camera (2026-12-25)
+
+Dirk, live in the mesh-demo world: a block's label
+showed in front of him, and the **same label again,
+mirrored, for a block behind him**. The labels are 2D
+overlay text drawn at `GetWorldToScreen(anchor,
+camera)` — and for a point behind the camera that
+projection folds back onto the screen at a mirrored
+position instead of landing off-screen. Nothing
+checked "in front" before projecting. All three label
+paths had the flaw: the **block labels**, the
+**participant name labels** over the capsules, and the
+Upworld's **doorway label** (visible there once the
+orbiting camera turns its back on the doorway). The
+fix is a guard, not a new projection: a label is drawn
+only when its anchor is in front of the camera —
+`COMMONS_POINTINFRONT` in `commons.c` takes the
+camera's position and target plus the anchor point
+and returns TRUE only when the dot product of the
+view direction with the camera-to-anchor vector is
+positive, so a point exactly side-on is hidden too.
+Position above the block, size and colour are
+unchanged. The helper is pure, so the suite tests it
+directly: ahead → visible, behind → hidden, side-on
+→ hidden, plus a moved, pitched camera and a camera
+with no view direction — ten new checks, suite now
+**208/208**, plain and ASan/UBSan, and all fifteen
+sources still compile warning-free against the stub
+and the real raylib headers (master and 5.5). What
+only Dirk's screen proves: turn your back on a
+labelled block and the mirrored label is gone.
+
+### Stap 5.3 — custom meshes rendered black (2026-12-25)
+
+Dirk, live in his New York update: the **Flatiron
+prism and the Bow Bridge — the two custom meshes —
+stood pitch black** in the world, while every box and
+sphere around them looked right. The cause is in
+`APP_BUILDMODELS`: it copied a mesh block's vertices,
+texcoords, normals and indices into the raylib `Mesh`
+but never allocated `mesh.colors`. raylib's shaders
+multiply texture × diffuse × **vertex colour**; with
+no colour buffer the attribute reads black, so the
+whole mesh renders black whatever its texture and
+block colour say. Boxes and spheres were immune —
+`GenMeshCube`/`GenMeshSphere` fill white vertex
+colours themselves; a hand-built mesh has to do it by
+hand. The fix: the mesh branch now also fills
+`mesh.colors` — `vertexCount × 4` unsigned chars, all
+255 (opaque white), through the new
+`COMMONS_MESHCOLOURS` helper. White is the right fill:
+the block's own colour already tints through the
+material diffuse, so the vertex colour must not tint
+a second time. Ownership matches the other arrays —
+malloc'd here, handed to the model, freed by
+`UnloadModel`; the no-memory path frees it with the
+rest. It is the only hand-built `Mesh` in the tree
+(the grep is one line long). The suite cannot link
+`app.c` (it needs the window), so the regression pin
+sits on the helper `APP_BUILDMODELS` calls: non-NULL,
+the full `vertexcount × 4` bytes (touching them all
+under ASan trips on a short allocation), every byte
+255, and NULL for a non-positive count — five new
+checks, suite now **213/213**, plain and ASan/UBSan,
+and all fifteen sources still compile warning-free
+against the stub and the real raylib headers (master
+and 5.5). What only Dirk's screen proves: the
+Flatiron and the bridge show their stone and wood
+again instead of black.
+
+### Stap 5.4 — the flickering floor (2026-12-25)
+
+Dirk, live in New York: **the floor flickered while
+walking, like two layers lying on each other** — his
+own description, and exactly right. `APP_DRAWWORLD`
+always drew the client's built-in ground (an 80×80
+green plane plus `DrawGrid`) at y=0, and then the
+map. A map's own ground ends at exactly y=0 — the
+New York ground box (centre −0.05, height 0.1) and
+the family home's floor slab alike — so over the
+central 80×80 m two opaque surfaces lay at one
+height and fought for the depth buffer: z-fighting.
+The fix is in the client, not the maps: while a map
+is loaded, the built-in plane drops to y=−0.05 and
+the grid goes with it (hand-drawn by
+`APP_DRAWGRIDAT`, because raylib's `DrawGrid` is
+nailed to y=0; its declaration joined the stub
+header, with `DrawLine3D`'s real signature). The
+map's ground now wins cleanly everywhere. The
+family-home map has no ground block of its own —
+its garden is this plane — so it simply keeps the
+plane as its lawn, 5 cm lower and visually
+unchanged; the house's floor slab, whose top is
+also y=0, stops fighting too. With no map loaded,
+the built-in fallback home keeps plane and grid at
+y=0, byte-for-byte the old code path, and the
+Upworld scene (its own separate plane) is untouched.
+The change lives in `app.c`, which the suite cannot
+link (it needs the window), so nothing new is
+unit-pinned; the suite stays **213/213**, plain and
+ASan/UBSan, and all fifteen sources still compile
+warning-free against the stub and the real raylib
+headers (master and 5.5). What only Dirk's screen
+proves: the New York floor lies still while he
+walks.
+
 ## What this is not yet
 
 No avatars or GLB, no world editing, one world choice

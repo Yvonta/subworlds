@@ -754,7 +754,17 @@ static void APP_BUILDMODELS(APP *v)
       mesh.texcoords = (float *)malloc((size_t)block->vertexcount * 2 * sizeof(float));
       mesh.normals = (float *)malloc((size_t)block->vertexcount * 3 * sizeof(float));
       mesh.indices = (unsigned short *)malloc((size_t)block->indexcount * sizeof(unsigned short));
-      if(mesh.vertices && mesh.texcoords && mesh.normals && mesh.indices)
+      /* raylib's shaders multiply the vertex colour into
+         every fragment; a hand-built mesh that leaves
+         colors NULL reads that attribute as black and
+         renders pitch black, whatever its texture and
+         diffuse say (step 5.3, Dirk's black Flatiron).
+         GenMeshCube/GenMeshSphere fill white colours
+         themselves - a copied mesh must do it by hand.
+         White, so the block's colour stays the only
+         tint; UnloadModel frees it with the rest. */
+      mesh.colors = COMMONS_MESHCOLOURS(block->vertexcount);
+      if(mesh.vertices && mesh.texcoords && mesh.normals && mesh.colors && mesh.indices)
       {
         memcpy(mesh.vertices, block->vertices, (size_t)block->vertexcount * 3 * sizeof(float));
         memcpy(mesh.texcoords, block->uvs, (size_t)block->vertexcount * 2 * sizeof(float));
@@ -767,6 +777,7 @@ static void APP_BUILDMODELS(APP *v)
         free(mesh.vertices);
         free(mesh.texcoords);
         free(mesh.normals);
+        free(mesh.colors);
         free(mesh.indices);
         E("step 5: geen geheugen voor mesh '%s'", block->id);
       }
@@ -1289,11 +1300,20 @@ static void APP_DRAWUPWORLD(APP *v)
 
   EndMode3D();
 
-  /* the choice's name floats over the doorway */
+  /* the choice's name floats over the doorway - only
+     while the doorway is in front of the camera; behind
+     it the projection folds back onto the screen and
+     the label would show mirrored (step 5.2) */
   char label[128];
+  Vector3 doorlabel = {0.0f, 5.2f, -3.0f};
   snprintf(label, sizeof(label), "Familiehuis - wereld %lld", v->config->worldid);
-  Vector2 labelpos = GetWorldToScreen((Vector3){0.0f, 5.2f, -3.0f}, camera);
-  DrawText(label, (int)labelpos.x - MeasureText(label, 24) / 2, (int)labelpos.y, 24, RAYWHITE);
+  if(COMMONS_POINTINFRONT(camera.position.x, camera.position.y, camera.position.z,
+                          camera.target.x, camera.target.y, camera.target.z,
+                          doorlabel.x, doorlabel.y, doorlabel.z))
+  {
+    Vector2 labelpos = GetWorldToScreen(doorlabel, camera);
+    DrawText(label, (int)labelpos.x - MeasureText(label, 24) / 2, (int)labelpos.y, 24, RAYWHITE);
+  }
 
   const char *title = "UPWORLD";
   DrawText(title, GetScreenWidth() / 2 - MeasureText(title, 42) / 2, 28, 42, RAYWHITE);
@@ -1545,6 +1565,22 @@ static void APP_DRAWMAP(APP *v)
   }
 }
 
+/* The DrawGrid(80, 1.0f) grid at a chosen height.
+   raylib's own DrawGrid is nailed to y=0 - it takes no
+   centre or height - so the lowered ground of step 5.4
+   draws the same lines by hand: one line per metre
+   over the same 80x80 field, the same greys (the
+   centre lines at 0.5, the rest at 0.75). */
+static void APP_DRAWGRIDAT(float y)
+{
+  for(int i = -40; i <= 40; i++)
+  {
+    Color colour = (i == 0) ? (Color){128, 128, 128, 255} : (Color){191, 191, 191, 255};
+    DrawLine3D((Vector3){(float)i, y, -40.0f}, (Vector3){(float)i, y, 40.0f}, colour);
+    DrawLine3D((Vector3){-40.0f, y, (float)i}, (Vector3){40.0f, y, (float)i}, colour);
+  }
+}
+
 static void APP_DRAWWORLD(APP *v)
 {
   float cosheading = cosf(v->pitch);
@@ -1559,8 +1595,28 @@ static void APP_DRAWWORLD(APP *v)
   ClearBackground(SKYBLUE);
   BeginMode3D(camera);
 
-  DrawPlane((Vector3){0.0f, 0.0f, 0.0f}, (Vector2){80.0f, 80.0f}, (Color){110, 170, 90, 255});
-  DrawGrid(80, 1.0f);
+  /* While a map is loaded the built-in ground drops
+     5 cm: a map's own ground ends at y=0 (the New York
+     ground box, the family home's floor slab), and two
+     opaque surfaces at exactly one height fight for
+     the depth buffer - the floor flickers while you
+     walk (z-fighting, step 5.4). At -0.05 the map's
+     ground wins cleanly, and a map with no full ground
+     of its own (the family home, whose garden has no
+     ground block) keeps this plane as its lawn, 5 cm
+     lower and visually unchanged. With no map loaded
+     the built-in home keeps plane and grid at y=0,
+     exactly as before. */
+  if(v->map)
+  {
+    DrawPlane((Vector3){0.0f, -0.05f, 0.0f}, (Vector2){80.0f, 80.0f}, (Color){110, 170, 90, 255});
+    APP_DRAWGRIDAT(-0.05f);
+  }
+  else
+  {
+    DrawPlane((Vector3){0.0f, 0.0f, 0.0f}, (Vector2){80.0f, 80.0f}, (Color){110, 170, 90, 255});
+    DrawGrid(80, 1.0f);
+  }
   if(v->map)
   {
     APP_DRAWMAP(v);
@@ -1593,7 +1649,9 @@ static void APP_DRAWWORLD(APP *v)
 
   EndMode3D();
 
-  /* name labels over the capsules */
+  /* name labels over the capsules - skipped while the
+     peer is behind the camera, where the projection
+     would fold the label back onto the screen (5.2) */
   for(int i = 0; i < APP_MAXPEERS; i++)
   {
     APPPEER *peer = &v->peers[i];
@@ -1602,15 +1660,26 @@ static void APP_DRAWWORLD(APP *v)
     {
       continue;
     }
+    Vector3 anchor = {peer->px, peer->py + 2.05f, peer->pz};
+    if(!COMMONS_POINTINFRONT(camera.position.x, camera.position.y, camera.position.z,
+                             camera.target.x, camera.target.y, camera.target.z,
+                             anchor.x, anchor.y, anchor.z))
+    {
+      continue;
+    }
     const char *name = APP_PEERNAME(v, peer->participant, fallback, (int)sizeof(fallback));
-    Vector2 pos = GetWorldToScreen((Vector3){peer->px, peer->py + 2.05f, peer->pz}, camera);
+    Vector2 pos = GetWorldToScreen(anchor, camera);
     DrawText(name, (int)pos.x - MeasureText(name, 18) / 2, (int)pos.y, 18,
              peer->speaking ? GOLD : RAYWHITE);
   }
 
   /* block labels (step 3/4): a clock's ticking time, a
      door's name - whatever the map or the block's script
-     last set, floating over the block */
+     last set, floating over the block. A block behind
+     the camera gets no label: GetWorldToScreen folds
+     its position back onto the screen, so its label
+     used to show up mirrored in front (step 5.2, found
+     live by Dirk) */
   if(v->map)
   {
     for(int i = 0; i < v->map->count; i++)
@@ -1623,6 +1692,12 @@ static void APP_DRAWWORLD(APP *v)
       Vector3 top = (Vector3){block->px + block->offx,
                               block->py + block->offy + block->sy / 2.0f + 0.35f,
                               block->pz + block->offz};
+      if(!COMMONS_POINTINFRONT(camera.position.x, camera.position.y, camera.position.z,
+                               camera.target.x, camera.target.y, camera.target.z,
+                               top.x, top.y, top.z))
+      {
+        continue;
+      }
       Vector2 pos = GetWorldToScreen(top, camera);
       DrawText(block->label, (int)pos.x - MeasureText(block->label, 18) / 2, (int)pos.y, 18, RAYWHITE);
     }
