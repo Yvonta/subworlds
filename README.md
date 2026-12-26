@@ -917,6 +917,13 @@ demo found.
   object, recentred and optionally scaled. Python
   standard library only. `tools/prism.obj` is its
   hand-written test input.
+- `tools/fetch-quickjs.sh` — fetches the QuickJS sources
+  into `third_party/quickjs` on a fresh clone (QuickJS is
+  third-party, Bellard/MIT, so the repo fetches it instead
+  of carrying it; the zip carries it vendored, where the
+  script simply does nothing). Lands on the last commit
+  that still has `libbf.c` (2024-02-14) — the same
+  approach `maak-live-iso.sh` uses.
 - `src/audio.c/.h` — new in step 2: the miniaudio wrapper —
   duplex device, push-to-talk capture ring, per-speaker
   jitter-buffered playback. The device-free core is what
