@@ -12,10 +12,18 @@ A raylib window with two scenes:
 
 - **The Upworld** — the local 3D menu from the design round.
   Not an Axon world: no network, no other participants. Your
-  own capsule, a lit doorway labelled `Familiehuis - wereld
-  <worldid>` (the `worldid` config key), quiet far-off spheres,
-  and one line of text saying what this place is. **Enter**
-  walks in, **Esc** closes.
+  own capsule, quiet far-off spheres, and **a door for every
+  world you may enter**, each labelled with its world's
+  name. After a login the doors are the worlds your account
+  owns or belongs to (the API's `worldlist`); the configured
+  `worldid`'s door starts selected, and your account's
+  current world wears a gold sphere. Click a door to select
+  it, click the selected door (or press **Enter**) to step
+  through: the client first sets your account's world with
+  the API's `worldset`, so you land in the chosen world for
+  real — see the world-choice section below. Without a
+  login (the config fallback) there is one door, for the
+  configured world. **Esc** closes.
 - **The world scene** — on Enter the client connects to Axon
   (`axonurl`), sends the hello with the config's
   `apikey`/`userid` pair (the same hello Brains sends), and
@@ -31,7 +39,7 @@ A raylib window with two scenes:
   speaker's name. **Esc** sends BYE, disconnects and returns
   to the Upworld.
 
-## Stap 1.1/1.2 diagnose — receive hardening, a debug line, a slow-service log
+## Step 1.1/1.2 diagnostics — receive hardening, a debug line, a slow-service log
 
 Dirk's first live run (2026-12-24): the Upworld is smooth,
 but walking in the world stutters and freezes, with move
@@ -59,10 +67,10 @@ instead of anyone guessing:
   scene: `FPS`, the milliseconds the network service call
   took this frame and at its worst since entering
   (`service … ms (max … ms)`), the packages received in
-  the last full second by group (`pakketten/s: controle,
-  beweging, chat, pcm, overig`), and how often the
-  connection has dropped since entering (`verbinding
-  verbroken: Nx`). PCM is counted even though step 1
+  the last full second by group (`packages/s: control,
+  movement, chat, pcm, other`), and how often the
+  connection has dropped since entering (`connection
+  dropped: Nx`). PCM is counted even though step 1
   otherwise ignores it.
 
 **What to report back from the next live run:** walk
@@ -72,7 +80,7 @@ milliseconds, the service call itself stalls. If the
 freezes coincide with the **pcm** count rising - a clone
 speaking floods the client with voice packages it must
 chew through - the receive volume is the problem. If
-`verbinding verbroken` climbs, the connection is dropping
+`connection dropped` climbs, the connection is dropping
 and the freeze is the reconnect gap. And if all three stay
 calm while the picture still hitches, the stall is not in
 the network path at all, and the next look goes to the
@@ -98,20 +106,20 @@ the inside (diagnostics only, no behaviour change):
   milliseconds (ring read + `lws_write`), and the counts
   of established / closed / connection-error events.
 - **Lifecycle lines in the terminal log**, timestamped
-  like everything else there: `Verbinden met host:port`
+  like everything else there: `Connecting to host:port`
   when the connection is set up (host and port only, never
-  the credentials), `Verbinding tot stand gekomen` when it
-  is established, `Verbinding gesloten` when it closes,
+  the credentials), `Connection established` when it
+  is established, `Connection closed` when it closes,
   and the connection error with libwebsockets' reason
   string when there is one.
-- **A `trage service:` log line** whenever one service
+- **A `slow service:` log line** whenever one service
   call takes longer than 250 ms: the duration, then the
   counters accumulated since the previous such line -
-  `ontvangst N oproepen, B bytes, X ms - verzenden N
-  oproepen, Y ms - verbinding N geopend, N gesloten, N
-  fouten`.
+  `receive N calls, B bytes, X ms - send N
+  calls, Y ms - connection N opened, N closed, N
+  errors`.
 
-**How to read the `trage service:` line:** if the receive
+**How to read the `slow service:` line:** if the receive
 milliseconds are close to the call's total, the time is
 ours - the stream dispatch and the app's handling of what
 arrived. If the writable milliseconds are close to the
@@ -124,11 +132,11 @@ at that moment.
 
 **What to copy back from the next live run:** when it
 freezes, copy the terminal lines from just before the
-freeze through the `trage service:` line that follows it -
+freeze through the `slow service:` line that follows it -
 the timestamps show the gap, and the line itself says
 where the time went.
 
-### Stap 1.3 — the freeze is fixed
+### Step 1.3 — the freeze is fixed
 
 Dirk found and proved the cause live on 2026-12-24: the
 service timeout itself. `APP_RUN` called
@@ -140,10 +148,10 @@ while almost no traffic flowed. Passing **-1** instead,
 so the event loop uses its own next-event timeout, makes
 the call return promptly and walking is smooth. The fix
 is that one argument in `src/app.c`; the diagnostics from
-1.1 and 1.2 (debug line, service timing, `trage service:`
+1.1 and 1.2 (debug line, service timing, `slow service:`
 log) stay in, as they are what found this.
 
-## Stap 2 — voice and login (Dirk named 1 + 5, 2026-12-24)
+## Step 2 — voice and login (Dirk named 1 + 5, 2026-12-24)
 
 Step 2 adds the two things that turn the walking client
 into a visiting client: you can **talk**, and you **log
@@ -171,7 +179,7 @@ config.
   out and then **one ENDSTREAM with an empty payload**,
   which is what makes Axon finalise the utterance for its
   STT (`APP_ENDSTREAM` → `SPEECH_ENDUTTERANCE`). While
-  you talk, a red **JE SPREEKT** indicator shows in the
+  you talk, a red **YOU ARE SPEAKING** indicator shows in the
   world scene. Nothing is captured before the press: the
   capture gate only opens while `V` is down.
 - **Listening:** Axon sends each speaker's PCM with the
@@ -225,7 +233,7 @@ config.
   only issues them for user and clone rows), so the login
   scene tells you to log in with your normal user
   account. Other failures show the API's code and
-  message (a wrong password is translated to Dutch).
+  message (a wrong password gets a plain English message).
 - **One API truth worth knowing:** `useridissue`
   *replaces* the userid token of that account row. After
   a login, a userid you had saved earlier for the **same**
@@ -248,17 +256,17 @@ config.
    maintainer account — that one stops at the 1403 text).
    You land in the Upworld; press Enter for the world.
 4. Walk up to Stefan, **hold `V` and talk**, watch the
-   JE SPREEKT indicator, release `V`. Stefan should hear
+   YOU ARE SPEAKING indicator, release `V`. Stefan should hear
    the transcription and answer **in voice**; his name
    label colours while he speaks, and the debug line's
    `pcm` counter climbs while his answer plays.
 5. Also check the old path still works: press `T`, type a
    line, Enter — Stefan answers typed chat as before.
 
-### Stap 2.1 — sentence bursts no longer lose their start
+### Step 2.1 — sentence bursts no longer lose their start
 
-Dirk, live on step 2: "hij slikt soms audio in, alsof de
-audio sneller wil dan kan" — a clone's answer sometimes
+Dirk, live on step 2: "it sometimes swallows audio, as if the
+audio wants to go faster than it can" — a clone's answer sometimes
 lost pieces. The cause was on both sides of the wire:
 Axon synthesises clone speech **per sentence** and sends
 a finished sentence's PCM to listeners in one burst,
@@ -273,15 +281,15 @@ delivery at realtime inside Axon would fix this for
 every client at once, at the cost of changing the
 server all clients share.
 
-### Stap 2.2 — the playback buffer grows again
+### Step 2.2 — the playback buffer grows again
 
-Dirk, after step 2.1: the 12 seconds "mag wel groter
-nog". The ring is now **30 seconds per speaker** — a
+Dirk, after step 2.1: the 12 seconds "could be bigger
+still". The ring is now **30 seconds per speaker** — a
 clone can speak a very long sentence indeed before the
 client would have to drop anything. Same mechanism,
 same emergency valve, just more room.
 
-## Stap 3 — the world as data (Dirk named 3 + 4, 2026-12-24)
+## Step 3 — the world as data (Dirk named 3 + 4, 2026-12-24)
 
 Step 1's family house was hardcoded in the client
 (`APP_DRAWHOME`). From this step the world is **data**:
@@ -325,7 +333,7 @@ scene itself, a list of blocks.
 ```json
 {"id": "frontdoor", "type": "box",
  "position": [0, 1.1, -3.5], "size": [1.2, 2.2, 0.18],
- "colour": [146, 102, 64], "label": "deur",
+ "colour": [146, 102, 64], "label": "door",
  "fields": {"slidespeed": 2},
  "script": "function onApproach() { ... }"}
 ```
@@ -350,24 +358,25 @@ a document that is not JSON at all fails as a whole.
 ### The client side
 
 World entry now runs: keep the login scene's API client
-alive → **`mapget` prefetch for the configured
-`worldid`** → parse → build the scene from the blocks →
-connect to Axon as before. The world you actually land
-in is your API account's `worldid` (Axon's WELCOME says
-so), and **the landed world decides the map**: when the
-WELCOME names another world than the prefetch, the
-client fetches that world's map instead (one blocking
-call in the frame loop, never inside the receive
-callback) and logs the correction. So config `worldid`
-is only the prefetch guess and the Upworld doorway
-label — seed the world your account lands in (Stefan:
-2, Gandhi/Bram: 1), whatever the config says. The
-ground plane stays the client's. The debug line says
-where the map came from, and for which world:
+alive → (from a door choice) **`worldset` moves the
+account's `worldid` to the chosen world** → **`mapget`
+prefetch for the chosen world** (the Upworld choice,
+preselected by the config `worldid`) → parse → build
+the scene from the blocks → connect to Axon as before.
+The world you land in is your API account's `worldid`
+(Axon's WELCOME says so) — which the door choice just
+set — and **the landed world decides the map**: when
+the WELCOME names another world than the prefetch (an
+account moved between the choice and the hello, say),
+the client fetches that world's map instead (one
+blocking call in the frame loop, never inside the
+receive callback) and logs the correction.
+The ground plane stays the client's. The debug line
+says where the map came from, and for which world:
 
-- `kaart: API - 14 blokken (wereld 2, versie 1)` — data,
+- `map: API - 14 blocks (world 2, version 1)` — data,
   for the world named.
-- `kaart: ingebouwd (API gaf geen kaart voor wereld 2)`
+- `map: built-in (the API gave no map for world 2)`
   — fallback: step 1's built-in house, drawn exactly as
   before. Any failure lands here (no map published for
   that world, API unreachable, unparsable document); the
@@ -376,8 +385,11 @@ where the map came from, and for which world:
 Without a login (the config fallback with `apikey` +
 `userid` filled), the fetch runs on the Api-Token alone,
 which the API honours for the token maintainer's own
-worlds. The Upworld doorway keeps naming the configured
-`worldid`, as in step 1.
+worlds. The Upworld then has no doors to list (worldlist
+needs a session) and keeps its single door for the
+configured `worldid`, as in step 1 — and with no session
+there is no `worldset` either, so that door enters the
+account's world exactly as before.
 
 ### The seed: the family home as data
 
@@ -405,7 +417,7 @@ the seed was verified here by publishing it through the
 API's validator and reading it back with `mapget`. The
 script is safe to re-run: it replaces version 1.
 
-## Stap 4 (schijf 1) — smart blocks
+## Step 4 (slice 1) — smart blocks
 
 A block with a `script` is a smart block (Afterlife
 design §3A). This first slice is **client-side
@@ -458,7 +470,7 @@ memory limit per runtime. A script that overruns —
 `while (true) {}` is the textbook case — is interrupted,
 **paused** (its block is never called again), and the
 pause plus the reason land in the log and on the debug
-line: `script gepauzeerd: blok runaway: ...`. A script
+line: `script paused: block runaway: ...`. A script
 that throws, or does not parse at all, is paused the
 same way. Nothing a script does can hang or crash the
 client; the frame loop and the other blocks carry on.
@@ -508,14 +520,14 @@ test suite verbatim (see below).
    `mariadb yvontaapi < seed/familyhome-map.sql`.
 3. Build and start the client as usual; log in (or use
    the config fallback) and enter the world. The debug
-   line should read `kaart: API - 14 blokken (wereld N,
-   versie 1)` with N the world you landed in — and the
+   line should read `map: API - 14 blocks (world N,
+   version 1)` with N the world you landed in — and the
    house you see is the same house as step 1, but now it
    **arrived as data**. If the config's `worldid` names
    another world, that is fine now: the log shows
-   `map: kaart was opgehaald voor wereld X, maar Axon
-   zette je in wereld N - kaart opnieuw ophalen voor
-   wereld N` and the landed world's map replaces the
+   `map: the map was fetched for world X, but Axon
+   put you in world N - fetching the map again for
+   world N` and the landed world's map replaces the
    prefetched one.
 4. Look at the small dark block on the front wall, right
    of the door: its label is the **world clock**,
@@ -532,11 +544,11 @@ test suite verbatim (see below).
    (edit the seed JSON, re-run the SQL) — then re-enter
    the world. The client must **not** hang: that block's
    script is paused, the debug line shows
-   `script gepauzeerd: blok treeball1: ...`, the clock
+   `script paused: block treeball1: ...`, the clock
    keeps ticking and the door still opens. Remove the
    script and re-run the SQL to restore the seed.
 
-## Stap 5 — meshes, rotation, textures, materials (Dirk named it, 2026-12-25)
+## Step 5 — meshes, rotation, textures, materials (Dirk named it, 2026-12-25)
 
 Step 4's blocks could only be boxes and balls in flat
 colours. Dirk's next step, in his words: objects should
@@ -689,7 +701,7 @@ mariadb yvontaapi < seed/newyork-mesh-demo.sql
    behind each other sort — the client does not sort
    transparent blocks against each other in this step.
 
-### Stap 5.1 — the ImageDrawLineV fix (2026-12-25)
+### Step 5.1 — the ImageDrawLineV fix (2026-12-25)
 
 Dirk's first real build of step 5 stopped in
 `APP_MAKETEXTURE`: the procedural textures drew their
@@ -715,7 +727,7 @@ across versions): zero warnings, and no other
 signature mismatch anywhere. Suite still 198/198,
 plain and ASan/UBSan.
 
-### Stap 5.2 — labels behind the camera (2026-12-25)
+### Step 5.2 — labels behind the camera (2026-12-25)
 
 Dirk, live in the mesh-demo world: a block's label
 showed in front of him, and the **same label again,
@@ -747,7 +759,7 @@ and the real raylib headers (master and 5.5). What
 only Dirk's screen proves: turn your back on a
 labelled block and the mirrored label is gone.
 
-### Stap 5.3 — custom meshes rendered black (2026-12-25)
+### Step 5.3 — custom meshes rendered black (2026-12-25)
 
 Dirk, live in his New York update: the **Flatiron
 prism and the Bow Bridge — the two custom meshes —
@@ -785,7 +797,7 @@ and 5.5). What only Dirk's screen proves: the
 Flatiron and the bridge show their stone and wood
 again instead of black.
 
-### Stap 5.4 — the flickering floor (2026-12-25)
+### Step 5.4 — the flickering floor (2026-12-25)
 
 Dirk, live in New York: **the floor flickered while
 walking, like two layers lying on each other** — his
@@ -821,7 +833,7 @@ headers (master and 5.5). What only Dirk's screen
 proves: the New York floor lies still while he
 walks.
 
-## Stap 6 — light, shadows, sky, normal maps, real textures (Dirk named it, 2026-12-26)
+## Step 6 — light, shadows, sky, normal maps, real textures (Dirk named it, 2026-12-26)
 
 Step 5's world was lit by three small look-shaders and
 a flat default. Dirk's step 6, in his words: a skybox,
@@ -892,8 +904,8 @@ with one top-level field:
 
 An unknown name falls back to `daynight` with one log
 line. The debug line says which sky is overhead:
-` - lucht: dag/nacht 18:24` (with the clock the sun
-follows) or ` - lucht: ruimte`. The Upworld and login
+` - sky: day/night 18:24` (with the clock the sun
+follows) or ` - sky: space`. The Upworld and login
 scenes keep their own fixed look.
 
 ### Block lights
@@ -968,8 +980,8 @@ lowercase letters, digits, `-` and `_`, never starting
 with `-` or `_`; `../secret`, `a/b`, `Brick` are
 refused with one log line and the block draws flat, as
 does a clean name no folder answers. The log says when
-a file serves: `step 6: texture 'brick' komt uit
-bestand ...`.
+a file serves: `step 6: texture 'brick' comes from
+file ...`.
 
 ### The demo seed
 
@@ -994,7 +1006,7 @@ mariadb yvontaapi < seed/lighting-demo.sql
    your account at it, and enter. It is daytime or
    evening by your clock — the demo follows it.
 2. **The sun and the sky.** The debug line ends with
-   ` - lucht: dag/nacht HH:MM` — your local time. The
+   ` - sky: day/night HH:MM` — your local time. The
    brick wall's mortar should sit visibly deeper than
    the bricks when the sun is low; the metal box should
    throw a glint as you walk past; every block throws
@@ -1016,13 +1028,13 @@ mariadb yvontaapi < seed/lighting-demo.sql
 5. **Space.** Give a test world `"sky": "space"` at
    the top of its map (beside `objects`) and re-enter:
    black sky, full stars at any hour, a steady sun.
-   The debug line says ` - lucht: ruimte`.
+   The debug line says ` - sky: space`.
 6. **Your own texture.** Put a photo as
    `textures/brick.png` beside your `subworlds.conf`
    (a square photo works best), restart the client and
    enter a world with brick blocks: they wear your
-   photo now — the log says `texture 'brick' komt uit
-   bestand`. Add `textures/brick_normal.png` beside it
+   photo now — the log says `texture 'brick' comes from
+   file`. Add `textures/brick_normal.png` beside it
    and that is its relief; without it, the relief is
    generated from the photo. A block with
    `"texture": "sand-2"` and a `textures/sand-2.jpg`
@@ -1036,7 +1048,7 @@ mariadb yvontaapi < seed/lighting-demo.sql
    parser and the scripts are pinned by the suite, the
    pictures are yours to verdict.
 
-## Stap 8 — collision and gravity (Dirk named it, 2026-12-26)
+## Step 8 — collision and gravity (Dirk named it, 2026-12-26)
 
 Step 7 was offered as a rendering night pack (bloom,
 emissive maps, fog) and Dirk picked this one instead:
@@ -1120,14 +1132,142 @@ is the one thing the two sides can disagree about.
    sliding door is the known exception: it stands at
    its map position for Axon.)
 
+## World choice in the Upworld: doors, and a worldset that makes them real (2026-12-27)
+
+Three commissions in one delivery: everything in
+English, a world choice in the Upworld, and — when the
+first version of the choice turned out to steer only
+the label and the prefetch — the API method and the
+doors that make the choice real.
+
+**Everything is in English now.** Every Dutch sentence
+in the tree is translated: the login scene and its error
+texts, the world scene's status and debug lines
+(`map: built-in ...`, ` - sky: day/night HH:MM`,
+`script paused: block <id>: ...`), the terminal log
+lines (the websocket lifecycle, `slow service:`, the
+texture and map lines), the seed's one Dutch label (the
+front door is `door` now, in the JSON, the SQL — whose
+hash it recomputes itself — and the fixtures that quote
+it), the README, the smart-blocks manual's quoted
+strings, and the comments that were still Dutch
+(websocketclient, packagering, log, the fetch script).
+The suite's assertions on those strings moved with them.
+
+**The Upworld has doors now, not a menu.** The first
+version listed the account's worlds as text rows over
+the scene; Dirk's word was that the Upworld must not
+be a normal menu — you choose a *door*. So after a
+login asks the API for the account's worlds — the
+`worldlist` method (`src/world.c` in the API tree: the
+worlds the logged-in account **owns or is a member
+of**, ordered by id; a login session is required,
+which is exactly what the login scene leaves behind) —
+the Upworld draws **one door per world** in a row
+across the scene, each labelled with its world's name
+and number. The selected door's frame is gold and its
+panel lit; your account's current world wears a gold
+sphere. **Clicking** a door selects it (a ray from the
+orbit camera through the mouse, against the doors'
+boxes, nearest hit wins); clicking the selected door,
+or **Enter**, steps through it; the **arrow keys**
+move the selection too. The configured `worldid`
+preselects its door at first; after a visit, the door
+of the world you just left is the selected one. The
+fetch runs once, right after the login (one more
+blocking call while the login frame is up, the
+established shape); a failed fetch or an empty list
+simply leaves the single configured door, and the
+config fallback — which has no session to list or set
+with — keeps that single door from the start, entering
+the configured world exactly as before. At most nine
+doors stand at once; a longer list (the client caps it
+at 64 worlds) windows around the selection.
+
+**Stepping through a door sets your world first.**
+The landing was never the client's to choose: the
+Axon hello carries only `apikey` + `userid`, and the
+API's `userresolve` answers with the world on the
+account row (`users.worldid`). So the API gained the
+missing method: **`worldset`** — a JSON-RPC method
+beside `worldlist` that, for the logged-in caller
+(session required), sets his own `users.worldid` to a
+world he owns or is a member of (role ≠ banned — the
+same rule `worldlist` lists by). A non-member world is
+refused 1403, an unknown id 1404, a missing session
+1401. Stepping through a door now runs, end to end:
+click/Enter → `worldset` on the login session (one
+blocking call after the frame is drawn, the login
+call's shape) → on success the `mapget` prefetch for
+the chosen world → hello → WELCOME in the chosen
+world, for real. On a refusal the client stays in the
+Upworld and the status line carries the API's answer.
+The WELCOME still decides the map if it ever names
+another world (an account moved mid-flight), with the
+one refetch step 3 built.
+
+**Leaving a world no longer freezes.** The same
+morning's screenshot showed the client hanging on the
+way out of a world: the map teardown printed, the
+`[LWS Client] Connection closed` line printed, and
+then the window stopped answering. The hang was in
+`WEBSOCKETCLIENT_DESTROY`: after sending the BYE it
+ran a flush loop of ten `lws_service(..., 10)` calls —
+and on Dirk's libwebsockets build a short-timeout
+service call can wait for an event instead of
+returning when the timeout lapses (step 1.1 measured
+one `lws_service(..., 0)` at 24,985 ms), while a peer
+that has just closed may never send another event to
+wake it. The BYE never needed the flush (it is written
+directly with `lws_write`, which is why `SENDBYE`
+bypasses the ring), so teardown now writes the BYE and
+destroys the context without servicing the socket at
+all. A regression check pins it: the protocol test
+links the real websocketclient against a fake
+libwebsockets (`tests/stubs/`) that counts service
+calls, and DESTROY must make zero — with the old loop
+restored, exactly that check fails.
+
+**Build fix the same day: `GetMouseRay` is gone in
+raylib 6.x.** Dirk's first build of the doors stopped
+at `APP_UPDATEUPWORLD`: implicit declaration of
+`GetMouseRay`. The doors step had been compile-checked
+only against the stub, which declared the old name.
+The real headers tell the story: raylib 5.0 has only
+`GetMouseRay`; 5.5 made `GetScreenToWorldRay` the real
+name and kept `GetMouseRay` as a compatibility define;
+the 6.x headers dropped the define — and the raylib
+vendored on Dirk's machine is a 6.x master copy
+(current master calls itself 6.5-dev), so the old name
+no longer exists there. The fix is one shim,
+`APP_SCREENRAY` in `src/app.c`, which calls
+`GetScreenToWorldRay` on raylib ≥ 5.5 and `GetMouseRay`
+below that, guarded by the `RAYLIB_VERSION` macros;
+the stub now mirrors the real 5.5 header (version
+macros, the true declaration, the compat define), so
+the stub check takes the same branch as the real 5.5
+build. The doors step's other new calls
+(`GetRayCollisionBox`, the `Ray`/`RayCollision`/
+`BoundingBox` types, `KEY_LEFT`/`KEY_RIGHT` — 263/262
+in both) are unchanged between 5.5 and master.
+Verified: all 17 client sources compile `-Wall
+-Wextra` warning-free against the real 5.5 headers,
+the real master headers and the stub, and the shim's
+legacy branch was preprocessor-checked against the
+5.0 headers. Suite still 346/346, plain and
+ASan/UBSan. The lesson joins step 5.1's: a step that
+touches a new raylib call is only verified once it
+has compiled against the real headers, never the
+stub alone.
+
 ## What this is not yet
 
-No avatars or GLB, no world editing, one world choice
-in the Upworld. Smart blocks are slice 1 (see stap 4
+No avatars or GLB, no world editing. Smart blocks are
+slice 1 (see step 4
 above for what is deliberately later). A map still
 cannot bring its own shaders, and its textures are
 names — the built-ins, or image files that live beside
-the client, never in the map (stap 6). All of that is
+the client, never in the map (step 6). All of that is
 later steps, in the order Dirk names them.
 
 ## Build and run (Dirk's machine)
@@ -1183,7 +1323,12 @@ demo found.
   Step 3 added `mapget` (with a 4 MB response ceiling of
   its own; the other methods keep the 64 KB one) and kept
   the client alive past the login scene, so world entry
-  fetches the map on the login's session.
+  fetches the map on the login's session. The world
+  choice added `worldlist` on the same session, with its
+  parser beside the others and the `APICLIENTWORLD` rows
+  the Upworld's doors are built from; the doors step
+  added `worldset` the same way (stage 5), with its own
+  parser.
 - `src/worldmap.c/.h` — new in step 3: the map document
   parser — the `objects` array into blocks (type,
   position, size, colour, label, fields, script), with
@@ -1282,7 +1427,14 @@ demo found.
   material functions at their real 5.5 signatures and
   added `tests/stubs/rlgl.h` for the shadow framebuffer
   calls (with the 5.5 quirk noted in it: `rlLoadFramebuffer`
-  takes no arguments).
+  takes no arguments). The doors step added the ray types
+  (`Ray`, `RayCollision`, `BoundingBox`, `GetMouseRay`,
+  `GetRayCollisionBox`) and `KEY_LEFT`/`KEY_RIGHT`, and a
+  second stub beside them: `tests/stubs/libwebsockets.h`
+  + `lwsstub.c`, a fake libwebsockets the protocol test
+  links the real websocketclient against (the test
+  target's includes put `tests/stubs` first for it; the
+  real client build never sees it).
 
 Style follows Dirk's C conventions, as in the API, Axon and
 Brains: `FILENAME_FUNCTIONNAME` capitals, one typedef struct
@@ -1292,7 +1444,7 @@ lowercase config keys without underscores.
 
 ## Verified here (build VM, no raylib, no display)
 
-- `tests/test_protocol.c`: **311/311 checks pass**, in a plain
+- `tests/test_protocol.c`: **346/346 checks pass**, in a plain
   build and in an ASan/UBSan build — wire sizes (BUSPACKAGE
   4112, HELLO 256 with userid at offset 128, MOVEINPUT 16,
   MOVESTATE 32, speaker header 8), Axon-shaped
@@ -1357,7 +1509,9 @@ lowercase config keys without underscores.
   two-group build (our sources at `-Wall -Wextra`,
   QuickJS at `-w`), the ASan/UBSan build and the CMake
   route — 286/286 in each. (Step 8's counts are in its
-  own bullet below: 311/311.)
+  own bullet below: 311/311, and the world choice's
+  below that: 332/332, then 346/346 with the doors,
+  worldset and the teardown regression.)
 - The API side was verified live here too: the API's own
   suite still passes **18/18** with `mapget` built in,
   and a smoke run against the real API + a real database
@@ -1446,6 +1600,37 @@ lowercase config keys without underscores.
   headers (step 8's one new call, `IsKeyPressed(KEY_SPACE)`,
   needed `KEY_SPACE` added to the stub, with raylib's
   real value 32).
+- The world choice added 17 checks: the `worldlist`
+  response parser pinned to the API source's own shape
+  (world.c's rows through the real envelope — two worlds
+  with names and public flags read back, an empty list as
+  a success, an entry without a numeric id skipped, the
+  list capped at the caller's array, and the session-less
+  1401 with its stage), and the preselection lookup
+  (`APICLIENT_WORLDFINDINDEX`: found, not found, empty
+  list, NULL list). The method itself was verified live
+  here against the real API + a real database: refused
+  without a session (1401), the owner sees his world, a
+  stranger does not, and after `worldmemberadd` the
+  member does.
+- The doors step added 14 checks: the `worldset`
+  response parser pinned to the API's shape (the
+  confirmed worldid read back; the 1403 and 1404
+  refusals with their stage; a non-JSON answer as -1),
+  and the **teardown regression** — the real
+  websocketclient linked against the fake libwebsockets
+  in `tests/stubs/` (which answers CREATE with an
+  established connection and counts calls): DESTROY
+  writes a BYE, destroys exactly one context, and makes
+  **zero** `lws_service` calls; restoring the old flush
+  loop makes exactly that check fail. The API side is
+  pinned in the API's own suite (31/31, phase 4) and a
+  live smoke run: a member's `worldset` moves his row
+  and `userresolve` then returns the new world, a
+  non-member is refused. The suite is now **346/346**
+  in the plain, ASan/UBSan and CMake routes; the doors'
+  rendering and clicking are Dirk's screen to prove,
+  like the rest of the window.
 
 ## Only Dirk's machine can prove
 
@@ -1484,7 +1669,7 @@ lowercase config keys without underscores.
   UVs say, the metal highlight moves with the camera,
   the water glints and the glass is truly see-through —
   and how two transparent blocks sort against each
-  other — is for the live test in the stap 5 section.
+  other — is for the live test in the step 5 section.
 - **Step 6's rendering, whole and entire**: the unified
   lit shader has never run on a GPU here, the shadow map
   has never been drawn into, the skybox never seen. The
@@ -1495,18 +1680,32 @@ lowercase config keys without underscores.
   leans the right way, dusk looks like dusk, the stars
   read as stars, and a photo dropped into `textures/`
   lands on the blocks — that is the live test in the
-  stap 6 section, on Dirk's screen.
+  step 6 section, on Dirk's screen.
 - **Step 8's game feel**: the resolver is pinned by the
   suite (walls, landings, the door push, the jump arc),
   but whether gravity at 24 m/s² and a 1.33 m jump *feel*
   right, whether the step-up reads as a step and not a
   teleport, and whether the door's push feels like a
-  push — that is the live test in the stap 8 section,
+  push — that is the live test in the step 8 section,
   on Dirk's machine, with his hands on the keys. Also
   unproven anywhere: what a second participant's client
   makes of you standing on the glass box — Axon's
-  broadcast now carries the height (see Stap 8), so
+  broadcast now carries the height (see Step 8), so
   this is a live two-client check, not a known gap.
+- **The doors on screen**: log in with an account
+  that owns or belongs to more than one world (e.g. give
+  your normal account a membership in Stefan's world 2
+  with `worldmemberadd`, or create a second world): the
+  Upworld should show a door per world, preselect the
+  configured `worldid`'s door, follow the arrows and the
+  mouse (one click selects, a second click on the same
+  door steps through), and the gold sphere should sit
+  over your account's current world. Stepping through
+  another world's door should land you in *that* world
+  this time — `worldset` moved your account first —
+  with that world's map drawn; and leaving a world with
+  Esc should return to the Upworld promptly (the
+  teardown freeze of 2026-12-27, fixed above).
 
 ## Known limits (not defects)
 
@@ -1514,7 +1713,7 @@ lowercase config keys without underscores.
   who arrives later, not who was already there (the
   presence-on-join gap, Dirk 2026-12-22: "leave it for now").
   A participant who was in the world before you shows as
-  `deelnemer <id>` until he speaks or rejoins; his capsule
+  `participant <id>` until he speaks or rejoins; his capsule
   and position are correct from the first movement update.
 - **Own position is a prediction.** Axon owns the real
   position; the client integrates the same intent with
@@ -1525,14 +1724,20 @@ lowercase config keys without underscores.
   and since the Axon physics follow-up (2026-12-26) the
   server runs the same physics over the same blocks, so
   the broadcast agrees — except for scripted blocks,
-  whose offsets only exist here (see Stap 8).
-- The `worldid` config key labels the Upworld doorway and
-  names the map prefetch only. The world you land in is
-  your API account's `worldid`, as with every Axon client,
-  and the landed world's map is the one drawn (a mismatch
-  refetches once, after the WELCOME).
+  whose offsets only exist here (see Step 8).
+- **Setting your world needs the login session.** The
+  doors can only move your account (`worldset`) when
+  you logged in; the config fallback (a config carrying
+  both `apikey` and `userid`) has no session, so its
+  single door enters the account's world as it stands —
+  the row only changes through a login, or a maintainer
+  setting it directly. A door whose `worldset` the API
+  refuses (the world was deleted, or your membership
+  ended, between the list and the click) leaves you in
+  the Upworld with the refusal on the status line; you
+  are never landed somewhere you did not choose.
 - **Login is one blocking call.** Pressing Enter draws the
-  "Inloggen..." frame first, then the window waits for the
+  "Logging in..." frame first, then the window waits for the
   API's answer (15 s timeout worst case, a second or two
   locally). Simple and honest for a local stack; a network
   thread is a later step's luxury.

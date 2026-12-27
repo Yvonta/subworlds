@@ -9,7 +9,7 @@
 
 typedef struct {
     BUSPACKAGE *buffer;
-    size_t sizesamples; // Totaal aantal packages in de buffer
+    size_t sizesamples; // Total number of packages in the buffer
     size_t writeptr;
     size_t readptr;
     int channels;
@@ -18,17 +18,17 @@ typedef struct {
 PACKAGERING *PACKAGERING_CREATE(BUSPACKAGE *storage, size_t sizesamples);
 void PACKAGERING_DESTROY(PACKAGERING *rb);
 
-// Hoeveel packages zijn er beschikbaar om te lezen?
+// How many packages are available to read?
 size_t PACKAGERING_AVAILABLEREAD(PACKAGERING *rb);
 
-// Hoeveel ruimte (packages) is er nog vrij om te schrijven?
+// How much room (packages) is still free to write?
 size_t PACKAGERING_AVAILABLEWRITE(PACKAGERING *rb);
 
-// Schrijf een package naar de buffer. Retourneert aantal geschreven packages.
+// Write a package to the buffer. Returns the number of packages written.
 size_t PACKAGERING_WRITE(PACKAGERING *rb, BUSPACKAGE *data);
 
-// Lees een package uit de buffer. Retourneert aantal gelezen packages.
+// Read a package from the buffer. Returns the number of packages read.
 size_t PACKAGERING_READ(PACKAGERING *rb, BUSPACKAGE *data);
 
-// Verwijder het oudste package van het gegeven type. TRUE als er een weg was.
+// Remove the oldest package of the given type. TRUE when one was dropped.
 BOOL PACKAGERING_DROPOLDEST(PACKAGERING *rb, uint16_t type);

@@ -28,7 +28,7 @@ CRESULT LOG_MSG(const char *fmt, ...)
     vsnprintf(buffer, 2048, fmt, arg);
     va_end(arg);
 
-    // Voeg toe aan de interne gelinkte lijst
+    // Add to the internal linked list
     if(LOG_GET()->lines)
     {
     	LINKEDLIST_INSERT(LOG_GET()->lines, (void*)buffer);
@@ -39,7 +39,7 @@ CRESULT LOG_MSG(const char *fmt, ...)
         (*LOG_GET()->logfuncptr)(buffer);
     }
 
-    // Optioneel: schrijf nog steeds naar file
+    // Optional: still write to file as well
     if(LOG_GET()->file)
     {
         fprintf(LOG_GET()->file, "%s\n", buffer);

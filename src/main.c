@@ -52,7 +52,7 @@ int main(int argc, char **argv)
   CONFIG *config = CONFIG_CREATE(MAIN_CONFIGPATH(argc, argv));
   if(!config)
   {
-    E("config kon niet worden gemaakt");
+    E("could not create the config");
     LOG_DESTROY();
     return 1;
   }
@@ -60,7 +60,7 @@ int main(int argc, char **argv)
   APP *app = APP_CREATE(config);
   if(!app)
   {
-    E("app kon niet worden gemaakt");
+    E("could not create the app");
     CONFIG_DESTROY(config);
     LOG_DESTROY();
     return 1;

@@ -86,7 +86,7 @@ static const char *APP_PEERNAME(APP *v, uint32_t participant, char *fallback, in
   {
     return peer->name;
   }
-  snprintf(fallback, fallbacksize, "deelnemer %u", participant);
+  snprintf(fallback, fallbacksize, "participant %u", participant);
   return fallback;
 }
 
@@ -149,6 +149,7 @@ static void APP_ONRECEIVE(struct lws *wsi, BUSPACKAGE *bp)
         v->id = welcome.id;
         snprintf(v->name, sizeof(v->name), "%s", welcome.name);
         v->worldid = welcome.worldid;
+        v->currentworldid = welcome.worldid;
         v->canspeak = welcome.canspeak;
         v->canmove = welcome.canmove;
         v->tickrate = welcome.tickrate > 0 ? welcome.tickrate : 10;
@@ -158,7 +159,7 @@ static void APP_ONRECEIVE(struct lws *wsi, BUSPACKAGE *bp)
         PHYSICS_INIT(&v->physics, v->px, v->py, v->pz);
         v->heading = welcome.spawnheading;
         v->pitch = 0;
-        snprintf(v->status, sizeof(v->status), "Welkom in wereld %lld, %s.", welcome.worldid, welcome.name);
+        snprintf(v->status, sizeof(v->status), "Welcome to world %lld, %s.", welcome.worldid, welcome.name);
         E("welcome: participant %u in world %lld (speak %d, move %d, tick %d)",
           welcome.participant, welcome.worldid, welcome.canspeak, welcome.canmove, v->tickrate);
         /* The landed world decides the map, not the config:
@@ -180,7 +181,7 @@ static void APP_ONRECEIVE(struct lws *wsi, BUSPACKAGE *bp)
       BUSPACKAGECONTROLERROR error;
       if(BUSPACKAGE_CONTROLERROR(bp, &error))
       {
-        snprintf(v->status, sizeof(v->status), "Axon weigerde: %.220s (code %d)", error.message, error.code);
+        snprintf(v->status, sizeof(v->status), "Axon refused: %.220s (code %d)", error.message, error.code);
         E("axon error %d: %s", error.code, error.message);
       }
       break;
@@ -938,7 +939,7 @@ static BOOL APP_LOADTEXTUREFILE(const char *dir, const char *name, Image *image,
     Image loaded = LoadImage(candidate);
     if(!loaded.data)
     {
-      E("step 6: texturebestand %s bestaat maar is niet te laden", candidate);
+      E("step 6: texture file %s exists but could not be loaded", candidate);
       continue;
     }
     *image = loaded;
@@ -1005,8 +1006,8 @@ static void APP_RESOLVEFILETEXTURE(APP *v, APPFILETEXTURE *entry)
     UnloadImage(image);
     if(entry->hasdiffuse)
     {
-      E("step 6: texture '%s' komt uit bestand %s%s", entry->name, path,
-        normalfromfile ? " (met eigen normal map)" : " (normal map gegenereerd)");
+      E("step 6: texture '%s' comes from file %s%s", entry->name, path,
+        normalfromfile ? " (with its own normal map)" : " (normal map generated)");
       return;
     }
   }
@@ -1036,7 +1037,7 @@ static APPFILETEXTURE *APP_FINDFILETEXTURE(APP *v, const char *name, BOOL knownb
   APP_RESOLVEFILETEXTURE(v, entry);
   if(!entry->hasdiffuse && !knownbuiltin)
   {
-    E("step 6: texture '%s' niet gevonden (geen ingebouwde en geen bestand in een textures-map) - vlakke kleur", name);
+    E("step 6: texture '%s' not found (no built-in and no file in a textures folder) - flat colour", name);
   }
   return entry;
 }
@@ -1177,11 +1178,11 @@ static void APP_GFXENSURE(APP *v)
   }
   if(!v->gfxshadowready)
   {
-    E("step 6: schaduwkaart niet beschikbaar - de wereld draait zonder schaduwen");
+    E("step 6: shadow map not available - the world runs without shadows");
   }
 
   v->gfxready = TRUE;
-  E("step 6: licht, schaduwen, lucht en 1024-textures met normal maps klaar");
+  E("step 6: light, shadows, sky and 1024 textures with normal maps ready");
 }
 
 static void APP_GFXFREE(APP *v)
@@ -1330,7 +1331,7 @@ static void APP_BUILDMODELS(APP *v)
         free(mesh.normals);
         free(mesh.colors);
         free(mesh.indices);
-        E("step 5: geen geheugen voor mesh '%s'", block->id);
+        E("step 5: no memory for mesh '%s'", block->id);
       }
     }
     if(!built)
@@ -1419,21 +1420,151 @@ static void APP_FETCHMAP(APP *v, long long worldid)
       v->scripts = SMARTSCRIPTS_CREATE(v->map);
       APP_BUILDMODELS(v);
       snprintf(v->mapstatus, sizeof(v->mapstatus),
-               "kaart: API - %d blokken (wereld %lld, versie %lld)",
+               "map: API - %d blocks (world %lld, version %lld)",
                v->map->count, worldid, v->api->mapversion);
-      E("map: wereld %lld versie %lld geladen, %d blokken",
+      E("map: world %lld version %lld loaded, %d blocks",
         worldid, v->api->mapversion, v->map->count);
       return;
     }
-    E("map: wereld %lld gaf een kaart die niet te lezen was - ingebouwde kaart", worldid);
+    E("map: world %lld gave a map that could not be read - built-in map", worldid);
   }
   else if(v->api)
   {
-    E("mapget wereld %lld: code %d (%s) - ingebouwde kaart",
+    E("mapget world %lld: code %d (%s) - built-in map",
       worldid, v->api->code, v->api->message);
   }
   snprintf(v->mapstatus, sizeof(v->mapstatus),
-           "kaart: ingebouwd (API gaf geen kaart voor wereld %lld)", worldid);
+           "map: built-in (the API gave no map for world %lld)", worldid);
+}
+
+/* The Upworld's doors: the worlds the logged-in
+   account owns or is a member of, from the API's
+   worldlist, fetched once per login (from
+   APP_PERFORMLOGIN, where the session is fresh). The
+   account's current world preselects its door when it
+   is in the list. Without a session - the config
+   fallback - there is nothing to list, and a failed
+   call leaves the list empty the same way: the Upworld
+   then keeps its single configured door. */
+static void APP_FETCHWORLDS(APP *v)
+{
+  v->worldcount = 0;
+  v->worldselected = 0;
+  v->choiceworldid = v->config->worldid;
+  v->worldsloaded = TRUE;
+  if(!v->api || !v->api->sessionid[0])
+  {
+    return;
+  }
+  if(!APICLIENT_WORLDLIST(v->api, v->worlds, APICLIENT_MAXWORLDS, &v->worldcount))
+  {
+    E("worldlist: code %d (%s) - the Upworld keeps the configured world",
+      v->api->code, v->api->message);
+    v->worldcount = 0;
+    return;
+  }
+  E("worldlist: %d world(s) to choose from", v->worldcount);
+  int preselect = APICLIENT_WORLDFINDINDEX(v->worlds, v->worldcount, v->currentworldid);
+  if(preselect >= 0)
+  {
+    v->worldselected = preselect;
+  }
+  if(v->worldcount > 0)
+  {
+    v->choiceworldid = v->worlds[v->worldselected].worldid;
+  }
+}
+
+/* Moves the Upworld selection to a door, wrapping at
+   both ends; choiceworldid follows the door. */
+static void APP_SELECTWORLD(APP *v, int index)
+{
+  if(v->worldcount <= 0)
+  {
+    return;
+  }
+  if(index < 0)
+  {
+    index = v->worldcount - 1;
+  }
+  if(index >= v->worldcount)
+  {
+    index = 0;
+  }
+  v->worldselected = index;
+  v->choiceworldid = v->worlds[index].worldid;
+}
+
+/* The doors' layout, shared by the draw and the mouse
+   ray test: a row of doors on the far side of the
+   capsule (z = APP_UPWORLDDOORZ, the old single
+   doorway's place), spaced APP_UPWORLDDOORSPACING
+   apart and centred on x = 0. At most
+   APP_UPWORLDDOORVISIBLE doors stand at once; a longer
+   world list windows around the selection, the way the
+   old text list windowed its rows. Without a world
+   list there is exactly one door: the configured
+   world's, at the centre. */
+#define APP_UPWORLDDOORZ (-3.0f)
+#define APP_UPWORLDDOORSPACING 3.6f
+#define APP_UPWORLDDOORVISIBLE 9
+
+static int APP_UPWORLDDOORCOUNT(APP *v)
+{
+  if(v->worldcount <= 0)
+  {
+    return 1;
+  }
+  return v->worldcount < APP_UPWORLDDOORVISIBLE ? v->worldcount : APP_UPWORLDDOORVISIBLE;
+}
+
+static int APP_UPWORLDDOORFIRST(APP *v)
+{
+  if(v->worldcount <= APP_UPWORLDDOORVISIBLE)
+  {
+    return 0;
+  }
+  int first = v->worldselected - APP_UPWORLDDOORVISIBLE / 2;
+  if(first < 0)
+  {
+    first = 0;
+  }
+  if(first + APP_UPWORLDDOORVISIBLE > v->worldcount)
+  {
+    first = v->worldcount - APP_UPWORLDDOORVISIBLE;
+  }
+  return first;
+}
+
+static float APP_UPWORLDDOORX(int slot, int shown)
+{
+  return ((float)slot - (float)(shown - 1) / 2.0f) * APP_UPWORLDDOORSPACING;
+}
+
+/* The world behind door slot `slot` of the ones shown:
+   its worldlist index, or -1 for the single configured
+   door (which has no list entry). */
+static int APP_UPWORLDDOORWORLD(APP *v, int slot)
+{
+  if(v->worldcount <= 0)
+  {
+    return -1;
+  }
+  return APP_UPWORLDDOORFIRST(v) + slot;
+}
+
+/* The orbit camera of the Upworld, shared by the draw
+   and the mouse ray test so a click hits the door the
+   player actually sees. */
+static Camera3D APP_UPWORLDCAMERA(APP *v)
+{
+  Camera3D camera = {0};
+  camera.position = (Vector3){sinf(v->upworldyaw) * 6.5f, 2.4f, 3.0f + cosf(v->upworldyaw) * 6.5f};
+  camera.target = (Vector3){0.0f, 1.2f, 3.0f};
+  camera.up = (Vector3){0.0f, 1.0f, 0.0f};
+  camera.fovy = 55.0f;
+  camera.projection = CAMERA_PERSPECTIVE;
+  return camera;
 }
 
 static void APP_ENTERWORLD(APP *v)
@@ -1441,22 +1572,24 @@ static void APP_ENTERWORLD(APP *v)
   if(!v->config->apikey[0] || !v->hellouserid[0])
   {
     snprintf(v->status, sizeof(v->status),
-             "Er zijn geen inloggegevens voor de hello - log eerst in, of zet apikey en userid in subworlds.conf.");
+             "There are no credentials for the hello - log in first, or put apikey and userid in subworlds.conf.");
     return;
   }
 
-  /* Prefetch the configured world (the fast path when the
-     account lands there too); a WELCOME for another world
-     flags a refetch for the landed world in APP_RUN. */
+  /* Prefetch the chosen world: after a door choice the
+     account's world was just set to it, so the WELCOME
+     normally names this same world; a WELCOME for
+     another world flags a refetch for the landed world
+     in APP_RUN. */
   v->maprefetchpending = FALSE;
   v->mapworldid = 0;
-  APP_FETCHMAP(v, v->config->worldid);
+  APP_FETCHMAP(v, v->choiceworldid);
 
   int port = 80;
   int usessl = 0;
   if(!APP_PARSEURL(v, &port, &usessl))
   {
-    snprintf(v->status, sizeof(v->status), "axonurl '%.180s' kan ik niet lezen (ws:// of wss:// verwacht).", v->config->axonurl);
+    snprintf(v->status, sizeof(v->status), "I cannot read axonurl '%.180s' (ws:// or wss:// expected).", v->config->axonurl);
     return;
   }
 
@@ -1474,7 +1607,7 @@ static void APP_ENTERWORLD(APP *v)
   v->client = WEBSOCKETCLIENT_CREATE(&wsconfig);
   if(!v->client)
   {
-    snprintf(v->status, sizeof(v->status), "Verbinden met Axon mislukt.");
+    snprintf(v->status, sizeof(v->status), "Connecting to Axon failed.");
     return;
   }
 
@@ -1514,9 +1647,37 @@ static void APP_ENTERWORLD(APP *v)
   v->chatopen = FALSE;
   v->chatinput[0] = '\0';
   memset(v->peers, 0, sizeof(v->peers));
-  snprintf(v->status, sizeof(v->status), "Verbinden met Axon op %.220s...", v->config->axonurl);
+  snprintf(v->status, sizeof(v->status), "Connecting to Axon at %.220s...", v->config->axonurl);
   v->scene = APP_SCENEWORLD;
   DisableCursor();
+}
+
+/* Stepping through a door: on the login session, first
+   move the account's own world to the chosen one (the
+   API's worldset), so userresolve lands the hello that
+   follows in the chosen world for real. A refusal keeps
+   the player in the Upworld with the API's answer on
+   the status line. Without a session - the config
+   fallback - there is nothing to set with, and entry is
+   the configured world's, exactly as before. Runs from
+   APP_RUN after the frame is drawn (choosepending), the
+   login call's shape: the worldset call blocks on the
+   API's answer. */
+static void APP_CHOOSEWORLD(APP *v)
+{
+  if(v->api && v->api->sessionid[0])
+  {
+    if(!APICLIENT_WORLDSET(v->api, v->choiceworldid))
+    {
+      snprintf(v->status, sizeof(v->status),
+               "The API refused that world: %.150s (code %d)", v->api->message, v->api->code);
+      E("worldset world %lld: code %d (%s)", v->choiceworldid, v->api->code, v->api->message);
+      return;
+    }
+    v->currentworldid = v->choiceworldid;
+    E("worldset: your world is now %lld", v->choiceworldid);
+  }
+  APP_ENTERWORLD(v);
 }
 
 static void APP_LEAVEWORLD(APP *v)
@@ -1536,7 +1697,7 @@ static void APP_LEAVEWORLD(APP *v)
   v->mapfromapi = FALSE;
   v->mapworldid = 0;
   v->maprefetchpending = FALSE;
-  snprintf(v->mapstatus, sizeof(v->mapstatus), "kaart: ingebouwd (nog niet opgehaald)");
+  snprintf(v->mapstatus, sizeof(v->mapstatus), "map: built-in (not fetched yet)");
   if(v->audio)
   {
     AUDIO_CLEARPLAYBACK(v->audio);
@@ -1544,8 +1705,9 @@ static void APP_LEAVEWORLD(APP *v)
   if(v->client)
   {
     /* SENDBYE first in words; DESTROY says bye once more
-       while flushing, which Axon tolerates - the socket is
-       already on its way down by then. */
+       and then destroys the context without servicing
+       it, which Axon tolerates - the socket is already
+       on its way down by then. */
     WEBSOCKETCLIENT_SENDBYE(v->client);
     WEBSOCKETCLIENT_DESTROY(v->client);
     v->client = NULL;
@@ -1553,7 +1715,19 @@ static void APP_LEAVEWORLD(APP *v)
   v->welcomed = FALSE;
   v->chatopen = FALSE;
   memset(v->peers, 0, sizeof(v->peers));
-  snprintf(v->status, sizeof(v->status), "Terug in de Upworld.");
+  /* Back at the doors: the selection rests on the world
+     just left (its WELCOME named it into currentworldid),
+     when that world has a door. */
+  if(v->worldcount > 0)
+  {
+    int back = APICLIENT_WORLDFINDINDEX(v->worlds, v->worldcount, v->currentworldid);
+    if(back >= 0)
+    {
+      v->worldselected = back;
+      v->choiceworldid = v->currentworldid;
+    }
+  }
+  snprintf(v->status, sizeof(v->status), "Back in the Upworld.");
   v->scene = APP_SCENEUPWORLD;
   EnableCursor();
 }
@@ -1567,6 +1741,8 @@ APP *APP_CREATE(CONFIG *config)
   }
   v->config = config;
   v->tickrate = 10;
+  v->choiceworldid = config->worldid;
+  v->currentworldid = config->worldid;
   /* The step-1 fallback: a config carrying both credentials
      skips the login scene and behaves exactly as before.
      Anything else logs in first (step 2's normal path). */
@@ -1578,9 +1754,9 @@ APP *APP_CREATE(CONFIG *config)
   else
   {
     v->scene = APP_SCENELOGIN;
-    snprintf(v->loginstatus, sizeof(v->loginstatus), "Log in met je gewone gebruikersaccount.");
+    snprintf(v->loginstatus, sizeof(v->loginstatus), "Log in with your normal user account.");
   }
-  snprintf(v->mapstatus, sizeof(v->mapstatus), "kaart: ingebouwd (nog niet opgehaald)");
+  snprintf(v->mapstatus, sizeof(v->mapstatus), "map: built-in (not fetched yet)");
   appcurrent = v;
   return v;
 }
@@ -1633,7 +1809,7 @@ void APP_DESTROY(APP *v)
 /* ---- the login scene (step 2) ---------------------------- */
 
 /* Runs the login -> useridissue flow. Called from APP_RUN
-   after the "Inloggen..." frame has been drawn, because the
+   after the "Logging in..." frame has been drawn, because the
    API call blocks while it waits for the answer. The
    password field is wiped whatever the outcome; nothing
    from the form is logged. */
@@ -1651,7 +1827,7 @@ static void APP_PERFORMLOGIN(APP *v)
   v->api = api;
   if(!api)
   {
-    snprintf(v->loginstatus, sizeof(v->loginstatus), "Inloggen mislukt: geen geheugen voor de API-client.");
+    snprintf(v->loginstatus, sizeof(v->loginstatus), "Login failed: no memory for the API client.");
     memset(v->loginpassword, 0, sizeof(v->loginpassword));
     return;
   }
@@ -1662,36 +1838,40 @@ static void APP_PERFORMLOGIN(APP *v)
   if(ok)
   {
     snprintf(v->hellouserid, sizeof(v->hellouserid), "%s", api->userid);
-    snprintf(v->status, sizeof(v->status), "Ingelogd als %.230s.", api->name[0] ? api->name : api->email);
+    snprintf(v->status, sizeof(v->status), "Logged in as %.230s.", api->name[0] ? api->name : api->email);
+    /* The world choice rides on the fresh session: one
+       more blocking call while the login frame is still
+       up, then the Upworld opens with the doors ready. */
+    APP_FETCHWORLDS(v);
     v->scene = APP_SCENEUPWORLD;
   }
   else if(api->stage == APICLIENT_STAGEUSERIDISSUE && api->code == 1403)
   {
     /* The API source's own rule (token.c): a userid can
        only be issued for a user or clone row, never for a
-       maintainer row. Said plainly, in Dutch: */
+       maintainer row. Said plainly: */
     snprintf(v->loginstatus, sizeof(v->loginstatus),
-             "Een maintaineraccount kan geen userid krijgen (1403). Log in met je gewone gebruikersaccount.");
+             "A maintainer account cannot receive a userid (1403). Log in with your normal user account.");
   }
   else if(api->stage == APICLIENT_STAGELOGIN && api->code == 1401 && !v->config->apikey[0])
   {
     snprintf(v->loginstatus, sizeof(v->loginstatus),
-             "De API weigert de login (1401): er staat geen apikey (app-token) in subworlds.conf.");
+             "The API refuses the login (1401): there is no apikey (app token) in subworlds.conf.");
   }
   else if(api->stage == APICLIENT_STAGELOGIN && api->code == 1401)
   {
     snprintf(v->loginstatus, sizeof(v->loginstatus),
-             "Inloggen mislukt: e-mailadres of wachtwoord klopt niet (1401).");
+             "Login failed: email address or password is wrong (1401).");
   }
   else if(api->code == -1)
   {
     snprintf(v->loginstatus, sizeof(v->loginstatus),
-             "Kan de API niet bereiken op %.150s - draait hij daar?", v->config->apibaseurl);
+             "Cannot reach the API at %.150s - is it running there?", v->config->apibaseurl);
   }
   else
   {
     snprintf(v->loginstatus, sizeof(v->loginstatus),
-             "Inloggen mislukt: %.170s (code %d).", api->message, api->code);
+             "Login failed: %.170s (code %d).", api->message, api->code);
   }
 }
 
@@ -1718,7 +1898,7 @@ static void APP_UPDATELOGIN(APP *v)
     else if(mouse.x >= panelx && mouse.x <= panelx + 520 && mouse.y >= 410 && mouse.y <= 456)
     {
       v->loginpending = TRUE;
-      snprintf(v->loginstatus, sizeof(v->loginstatus), "Inloggen...");
+      snprintf(v->loginstatus, sizeof(v->loginstatus), "Logging in...");
     }
   }
 
@@ -1756,7 +1936,7 @@ static void APP_UPDATELOGIN(APP *v)
     else
     {
       v->loginpending = TRUE;
-      snprintf(v->loginstatus, sizeof(v->loginstatus), "Inloggen...");
+      snprintf(v->loginstatus, sizeof(v->loginstatus), "Logging in...");
     }
   }
   if(IsKeyPressed(KEY_ESCAPE))
@@ -1775,7 +1955,7 @@ static void APP_DRAWLOGIN(APP *v)
 
   const char *title = "SUBWORLDS";
   DrawText(title, width / 2 - MeasureText(title, 42) / 2, 70, 42, RAYWHITE);
-  const char *sub = "Inloggen op de Yvonta API";
+  const char *sub = "Log in to the Yvonta API";
   DrawText(sub, width / 2 - MeasureText(sub, 22) / 2, 126, 22, LIGHTGRAY);
 
   DrawText("E-mail", panelx, 222, 20, RAYWHITE);
@@ -1784,7 +1964,7 @@ static void APP_DRAWLOGIN(APP *v)
   snprintf(emailline, sizeof(emailline), "%s%s", v->loginemail, v->loginfield == 0 ? "_" : "");
   DrawText(emailline, panelx + 12, 262, 20, RAYWHITE);
 
-  DrawText("Wachtwoord", panelx, 302, 20, RAYWHITE);
+  DrawText("Password", panelx, 302, 20, RAYWHITE);
   DrawRectangle(panelx, 330, 520, 44, v->loginfield == 1 ? (Color){52, 64, 110, 255} : (Color){34, 42, 78, 255});
   char stars[160];
   size_t passwordlen = strlen(v->loginpassword);
@@ -1806,29 +1986,103 @@ static void APP_DRAWLOGIN(APP *v)
   DrawText(stars, panelx + 12, 342, 20, RAYWHITE);
 
   DrawRectangle(panelx, 410, 520, 46, GOLD);
-  const char *button = "Inloggen";
+  const char *button = "Log in";
   DrawText(button, width / 2 - MeasureText(button, 22) / 2, 422, 22, BLACK);
 
   if(v->loginstatus[0])
   {
     DrawText(v->loginstatus, width / 2 - MeasureText(v->loginstatus, 17) / 2, 486, 17, GOLD);
   }
-  const char *hint = "Tab wisselt veld - Enter logt in - Esc sluit";
+  const char *hint = "Tab switches field - Enter logs in - Esc closes";
   DrawText(hint, width / 2 - MeasureText(hint, 16) / 2, height - 64, 16, GRAY);
-  const char *hint2 = "Gebruik je gewone gebruikersaccount; een maintaineraccount kan geen userid krijgen.";
+  const char *hint2 = "Use your normal user account; a maintainer account cannot receive a userid.";
   DrawText(hint2, width / 2 - MeasureText(hint2, 16) / 2, height - 38, 16, GRAY);
 }
 
 /* ---- the Upworld scene ---------------------------------- */
+
+/* The ray through a screen position, for picking an
+   Upworld door with the mouse. raylib renamed this
+   function along the way: 5.0 and older call it
+   GetMouseRay; 5.5 made GetScreenToWorldRay the real
+   name and kept GetMouseRay as a compatibility define;
+   the 6.x headers dropped that define, so a call to
+   GetMouseRay no longer compiles against the raylib
+   vendored on Dirk's machine (found 2026-12-27,
+   building the doors - the doors step had only been
+   compile-checked against the stub, which declared the
+   old name). The version guard calls whichever name
+   the headers in front of the compiler provide. */
+static Ray APP_SCREENRAY(Vector2 position, Camera3D camera)
+{
+#if RAYLIB_VERSION_MAJOR > 5 || (RAYLIB_VERSION_MAJOR == 5 && RAYLIB_VERSION_MINOR >= 5)
+  return GetScreenToWorldRay(position, camera);
+#else
+  return GetMouseRay(position, camera);
+#endif
+}
 
 static void APP_UPDATEUPWORLD(APP *v, float dt)
 {
   Vector2 delta = GetMouseDelta();
   v->upworldyaw += delta.x * 0.003f + dt * 0.05f;
 
+  /* The doors: the arrow keys move the selection, and a
+     mouse click picks the door under the cursor - a ray
+     from the camera through the mouse, tested against
+     every shown door's box, nearest hit wins. A click
+     on another door selects it; a click on the selected
+     door steps through it. Stepping through only flags
+     the choice here - the worldset call blocks, so it
+     runs after the frame is drawn (APP_RUN), the login
+     call's shape. */
+  if(v->worldcount > 0)
+  {
+    if(IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_DOWN))
+    {
+      APP_SELECTWORLD(v, v->worldselected + 1);
+    }
+    if(IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_UP))
+    {
+      APP_SELECTWORLD(v, v->worldselected - 1);
+    }
+  }
+  if(IsMouseButtonPressed(0))
+  {
+    Camera3D camera = APP_UPWORLDCAMERA(v);
+    Ray ray = APP_SCREENRAY(GetMousePosition(), camera);
+    int shown = APP_UPWORLDDOORCOUNT(v);
+    int best = -1;
+    float bestdistance = 0.0f;
+    for(int slot = 0; slot < shown; slot++)
+    {
+      float doorx = APP_UPWORLDDOORX(slot, shown);
+      BoundingBox box = {{doorx - 1.55f, 0.0f, APP_UPWORLDDOORZ - 0.35f},
+                         {doorx + 1.55f, 3.45f, APP_UPWORLDDOORZ + 0.35f}};
+      RayCollision hit = GetRayCollisionBox(ray, box);
+      if(hit.hit && (best < 0 || hit.distance < bestdistance))
+      {
+        best = slot;
+        bestdistance = hit.distance;
+      }
+    }
+    if(best >= 0)
+    {
+      int index = APP_UPWORLDDOORWORLD(v, best);
+      if(index < 0 || index == v->worldselected)
+      {
+        v->choosepending = TRUE;
+      }
+      else
+      {
+        APP_SELECTWORLD(v, index);
+      }
+    }
+  }
+
   if(IsKeyPressed(KEY_ENTER))
   {
-    APP_ENTERWORLD(v);
+    v->choosepending = TRUE;
   }
   if(IsKeyPressed(KEY_ESCAPE))
   {
@@ -1839,12 +2093,7 @@ static void APP_UPDATEUPWORLD(APP *v, float dt)
 static void APP_DRAWUPWORLD(APP *v)
 {
   Vector3 self = {0.0f, 0.0f, 3.0f};
-  Camera3D camera = {0};
-  camera.position = (Vector3){self.x + sinf(v->upworldyaw) * 6.5f, 2.4f, self.z + cosf(v->upworldyaw) * 6.5f};
-  camera.target = (Vector3){self.x, 1.2f, self.z};
-  camera.up = (Vector3){0.0f, 1.0f, 0.0f};
-  camera.fovy = 55.0f;
-  camera.projection = CAMERA_PERSPECTIVE;
+  Camera3D camera = APP_UPWORLDCAMERA(v);
 
   ClearBackground((Color){14, 18, 38, 255});
   BeginMode3D(camera);
@@ -1855,13 +2104,29 @@ static void APP_DRAWUPWORLD(APP *v)
   DrawCapsule((Vector3){self.x, self.y + 0.25f, self.z}, (Vector3){self.x, self.y + 1.45f, self.z},
               0.35f, 8, 4, SKYBLUE);
 
-  /* the one floating choice of step 1: a lit doorway for the
-     family home, with its world number from the config */
-  DrawCube((Vector3){-1.4f, 1.6f, -3.0f}, 0.3f, 3.2f, 0.3f, GOLD);
-  DrawCube((Vector3){1.4f, 1.6f, -3.0f}, 0.3f, 3.2f, 0.3f, GOLD);
-  DrawCube((Vector3){0.0f, 3.3f, -3.0f}, 3.1f, 0.3f, 0.3f, GOLD);
-  DrawCube((Vector3){0.0f, 1.5f, -3.0f}, 2.5f, 3.0f, 0.05f, (Color){70, 110, 190, 255});
-  DrawSphere((Vector3){0.0f, 4.3f, -3.0f}, 0.35f, GOLD);
+  /* the doors: one per world the account may enter (or
+     the single configured door without a world list),
+     in a row on the far side. The selected door's frame
+     is gold and its panel lit; the account's current
+     world wears the gold sphere. */
+  int shown = APP_UPWORLDDOORCOUNT(v);
+  for(int slot = 0; slot < shown; slot++)
+  {
+    int index = APP_UPWORLDDOORWORLD(v, slot);
+    long long doorworldid = index >= 0 ? v->worlds[index].worldid : v->config->worldid;
+    BOOL selected = index < 0 || index == v->worldselected;
+    float doorx = APP_UPWORLDDOORX(slot, shown);
+    Color frame = selected ? GOLD : (Color){120, 130, 170, 255};
+    Color panel = selected ? (Color){70, 110, 190, 255} : (Color){40, 55, 95, 255};
+    DrawCube((Vector3){doorx - 1.4f, 1.6f, APP_UPWORLDDOORZ}, 0.3f, 3.2f, 0.3f, frame);
+    DrawCube((Vector3){doorx + 1.4f, 1.6f, APP_UPWORLDDOORZ}, 0.3f, 3.2f, 0.3f, frame);
+    DrawCube((Vector3){doorx, 3.3f, APP_UPWORLDDOORZ}, 3.1f, 0.3f, 0.3f, frame);
+    DrawCube((Vector3){doorx, 1.5f, APP_UPWORLDDOORZ}, 2.5f, 3.0f, 0.05f, panel);
+    if(doorworldid == v->currentworldid)
+    {
+      DrawSphere((Vector3){doorx, 4.3f, APP_UPWORLDDOORZ}, 0.35f, GOLD);
+    }
+  }
 
   /* quiet far-off spheres: worlds not yet reachable */
   DrawSphere((Vector3){-14.0f, 5.0f, -18.0f}, 1.2f, (Color){90, 100, 150, 255});
@@ -1870,31 +2135,54 @@ static void APP_DRAWUPWORLD(APP *v)
 
   EndMode3D();
 
-  /* the choice's name floats over the doorway - only
-     while the doorway is in front of the camera; behind
-     it the projection folds back onto the screen and
-     the label would show mirrored (step 5.2) */
-  char label[128];
-  Vector3 doorlabel = {0.0f, 5.2f, -3.0f};
-  snprintf(label, sizeof(label), "Familiehuis - wereld %lld", v->config->worldid);
-  if(COMMONS_POINTINFRONT(camera.position.x, camera.position.y, camera.position.z,
-                          camera.target.x, camera.target.y, camera.target.z,
-                          doorlabel.x, doorlabel.y, doorlabel.z))
+  /* every door's name floats over it - only while the
+     door is in front of the camera; behind it the
+     projection folds back onto the screen and the label
+     would show mirrored (step 5.2). Without a world list
+     the single door keeps step 1's label. */
+  for(int slot = 0; slot < shown; slot++)
   {
-    Vector2 labelpos = GetWorldToScreen(doorlabel, camera);
-    DrawText(label, (int)labelpos.x - MeasureText(label, 24) / 2, (int)labelpos.y, 24, RAYWHITE);
+    int index = APP_UPWORLDDOORWORLD(v, slot);
+    char label[192];
+    BOOL selected;
+    if(index >= 0)
+    {
+      APICLIENTWORLD *world = &v->worlds[index];
+      snprintf(label, sizeof(label), "%s - world %lld", world->name[0] ? world->name : "?", world->worldid);
+      selected = index == v->worldselected;
+    }
+    else
+    {
+      snprintf(label, sizeof(label), "Family home - world %lld", v->config->worldid);
+      selected = TRUE;
+    }
+    Vector3 doorlabel = {APP_UPWORLDDOORX(slot, shown), 4.9f, APP_UPWORLDDOORZ};
+    if(COMMONS_POINTINFRONT(camera.position.x, camera.position.y, camera.position.z,
+                            camera.target.x, camera.target.y, camera.target.z,
+                            doorlabel.x, doorlabel.y, doorlabel.z))
+    {
+      Vector2 labelpos = GetWorldToScreen(doorlabel, camera);
+      int size = selected ? 24 : 20;
+      DrawText(label, (int)labelpos.x - MeasureText(label, size) / 2, (int)labelpos.y, size,
+               selected ? RAYWHITE : LIGHTGRAY);
+    }
   }
 
   const char *title = "UPWORLD";
   DrawText(title, GetScreenWidth() / 2 - MeasureText(title, 42) / 2, 28, 42, RAYWHITE);
-  const char *line1 = "Dit is de Upworld: jouw eigen lokale menu in 3D. Geen netwerk, geen andere mensen -";
-  const char *line2 = "alleen jij, je eigen capsule, en de werelden onder je.";
+  const char *line1 = "This is the Upworld: your own local menu in 3D. No network, no other people -";
+  const char *line2 = "just you, your own capsule, and a door for every world you may enter.";
   DrawText(line1, GetScreenWidth() / 2 - MeasureText(line1, 20) / 2, 84, 20, LIGHTGRAY);
   DrawText(line2, GetScreenWidth() / 2 - MeasureText(line2, 20) / 2, 108, 20, LIGHTGRAY);
+  const char *how = v->worldcount > 0
+    ? "Click a door to select it - click the selected door, or press Enter, to step through it"
+    : "Click the door, or press Enter, to step through it";
+  DrawText(how, GetScreenWidth() / 2 - MeasureText(how, 16) / 2, 136, 16, GRAY);
 
-  const char *enter = "Enter - ga het familiehuis binnen";
+  const char *enter = v->worldcount > 0 ? "Enter - step into the selected world"
+                                        : "Enter - step into the family home";
   DrawText(enter, GetScreenWidth() / 2 - MeasureText(enter, 22) / 2, GetScreenHeight() - 64, 22, GOLD);
-  const char *esc = "Esc - sluiten";
+  const char *esc = "Esc - close";
   DrawText(esc, GetScreenWidth() / 2 - MeasureText(esc, 16) / 2, GetScreenHeight() - 34, 16, GRAY);
 
   if(v->status[0])
@@ -1947,7 +2235,7 @@ static int APP_BUILDCOLLIDERS(APP *v)
     PHYSICSBOX *grown = realloc(v->colliders, (size_t)need * sizeof(PHYSICSBOX));
     if(!grown)
     {
-      E("physics: geen geheugen voor %d botsingsblokken - speler is even een spook", need);
+      E("physics: no memory for %d collision blocks - the player is a ghost for a frame", need);
       return 0;
     }
     v->colliders = grown;
@@ -2822,10 +3110,10 @@ static void APP_DRAWWORLD(APP *v)
   else
   {
     char line[320];
-    snprintf(line, sizeof(line), "Wereld %lld - %s (deelnemer %u)%s%s",
+    snprintf(line, sizeof(line), "World %lld - %s (participant %u)%s%s",
              v->worldid, v->name, v->participant,
-             v->canspeak ? "" : " - je mag hier niet spreken",
-             v->canmove ? "" : " - je mag hier niet bewegen");
+             v->canspeak ? "" : " - you may not speak here",
+             v->canmove ? "" : " - you may not move here");
     DrawText(line, 16, 14, 20, DARKGRAY);
   }
 
@@ -2840,31 +3128,31 @@ static void APP_DRAWWORLD(APP *v)
     char paused[300] = "";
     if(v->scripts && v->scripts->pausedcount > 0)
     {
-      snprintf(paused, sizeof(paused), " - script gepauzeerd: %.240s", v->scripts->lasterror);
+      snprintf(paused, sizeof(paused), " - script paused: %.240s", v->scripts->lasterror);
     }
     /* step 6: which sky is overhead, and at daynight the
        clock the sun is following */
     char skytxt[48] = "";
     if(v->map && v->map->sky == WORLDMAPSKY_SPACE)
     {
-      snprintf(skytxt, sizeof(skytxt), " - lucht: ruimte");
+      snprintf(skytxt, sizeof(skytxt), " - sky: space");
     }
     else
     {
       time_t now = time(NULL);
       struct tm local;
       localtime_r(&now, &local);
-      snprintf(skytxt, sizeof(skytxt), " - lucht: dag/nacht %02d:%02d", local.tm_hour, local.tm_min);
+      snprintf(skytxt, sizeof(skytxt), " - sky: day/night %02d:%02d", local.tm_hour, local.tm_min);
     }
     snprintf(debug, sizeof(debug),
-             "FPS %d - service %.1f ms (max %.1f ms) - pakketten/s: controle %d, beweging %d, chat %d, pcm %d, overig %d - verbinding verbroken: %dx - %.200s%s%s",
+             "FPS %d - service %.1f ms (max %.1f ms) - packages/s: control %d, movement %d, chat %d, pcm %d, other %d - connection dropped: %dx - %.200s%s%s",
              GetFPS(), v->servicelastms, v->servicemaxms,
              v->showncontrol, v->shownmovement, v->shownchat, v->shownpcm, v->shownother,
              v->disconnects, v->mapstatus, paused, skytxt);
     DrawText(debug, 16, 42, 16, DARKGRAY);
     if(v->client && !WEBSOCKETCLIENT_ISCONNECTED(v->client))
     {
-      DrawText("Verbinding met Axon verbroken.", 16, 66, 18, MAROON);
+      DrawText("Connection to Axon lost.", 16, 66, 18, MAROON);
     }
   }
 
@@ -2879,11 +3167,11 @@ static void APP_DRAWWORLD(APP *v)
   if(v->talking)
   {
     DrawRectangle(GetScreenWidth() - 316, GetScreenHeight() - 68, 300, 30, Fade(MAROON, 0.75f));
-    DrawText("JE SPREEKT - V ingedrukt", GetScreenWidth() - 300, GetScreenHeight() - 62, 18, RAYWHITE);
+    DrawText("YOU ARE SPEAKING - V held", GetScreenWidth() - 300, GetScreenHeight() - 62, 18, RAYWHITE);
   }
   else if(v->welcomed && !v->audiostarted)
   {
-    DrawText("Geen audioapparaat gevonden - praten kan niet, chatten wel.",
+    DrawText("No audio device found - talking is not possible, chatting is.",
              GetScreenWidth() - 560, GetScreenHeight() - 62, 16, MAROON);
   }
 
@@ -2895,7 +3183,7 @@ static void APP_DRAWWORLD(APP *v)
   }
   else
   {
-    DrawText("WASD bewegen - muis kijken - Shift rennen - V praten (houden) - E gebruiken - T chatten - Esc terug",
+    DrawText("WASD move - mouse look - Shift run - V talk (hold) - E use - T chat - Esc back",
              16, GetScreenHeight() - 30, 16, DARKGRAY);
   }
 }
@@ -2945,7 +3233,7 @@ void APP_RUN(APP *v)
            path, or neither (libwebsockets waiting itself). */
         WEBSOCKETCLIENTSTATS stats;
         WEBSOCKETCLIENT_TAKESTATS(v->client, &stats);
-        E("trage service: %.1f ms - ontvangst %d oproepen, %lld bytes, %.1f ms - verzenden %d oproepen, %.1f ms - verbinding %d geopend, %d gesloten, %d fouten",
+        E("slow service: %.1f ms - receive %d calls, %lld bytes, %.1f ms - send %d calls, %.1f ms - connection %d opened, %d closed, %d errors",
           v->servicelastms,
           stats.receivecalls, stats.receivebytes, stats.receivems,
           stats.writablecalls, stats.writablems,
@@ -2986,7 +3274,7 @@ void APP_RUN(APP *v)
       v->maprefetchpending = FALSE;
       if(v->worldid > 0 && v->worldid != v->mapworldid)
       {
-        E("map: kaart was opgehaald voor wereld %lld, maar Axon zette je in wereld %lld - kaart opnieuw ophalen voor wereld %lld",
+        E("map: the map was fetched for world %lld, but Axon put you in world %lld - fetching the map again for world %lld",
           v->mapworldid, v->worldid, v->worldid);
         APP_FETCHMAP(v, v->worldid);
       }
@@ -3053,12 +3341,24 @@ void APP_RUN(APP *v)
     EndDrawing();
 
     /* The login call blocks on the API's answer, so it
-       runs here - after the "Inloggen..." frame is on
+       runs here - after the "Logging in..." frame is on
        screen - instead of inside the update. */
     if(v->scene == APP_SCENELOGIN && v->loginpending)
     {
       v->loginpending = FALSE;
       APP_PERFORMLOGIN(v);
+    }
+
+    /* The door choice's worldset call blocks the same
+       way, so it runs here too - after the Upworld
+       frame is on screen - instead of inside the
+       update. On success it steps through the door
+       (APP_ENTERWORLD); on a refusal it only changes
+       the status line and the player stays here. */
+    if(v->scene == APP_SCENEUPWORLD && v->choosepending)
+    {
+      v->choosepending = FALSE;
+      APP_CHOOSEWORLD(v);
     }
   }
 

@@ -399,22 +399,22 @@ the normal case**, and never caches it between visits:
    receive code only sets a flag — a blocking HTTP call does
    not belong in the receive callback — and the frame loop
    fetches the landed world's map once, before drawing. The
-   log says, in Dutch, that the map was fetched for one world
-   but Axon placed you in another, and that it is fetching
-   again for the landed world.
+   log says that the map was fetched for one world but Axon
+   placed you in another, and that it is fetching again for
+   the landed world.
 4. Leaving the world destroys the map, its models and its
    script runtimes. Entering again starts at step 1. A map
    published while you are inside a world therefore reaches
    you on your next entry, not mid-visit.
 
 The second line in the client window — the debug line — says
-which source you are looking at. The texts are Dutch:
+which source you are looking at:
 
 | Debug text | Meaning |
 |---|---|
-| `kaart: ingebouwd (nog niet opgehaald)` | "Map: built-in (not fetched yet)" — the state before an entry's first fetch. |
-| `kaart: API - N blokken (wereld X, versie Y)` | "Map: API — N blocks (world X, version Y)" — the API map was used, and the parser kept N blocks. |
-| `kaart: ingebouwd (API gaf geen kaart voor wereld X)` | "Map: built-in (the API gave no map for world X)" — the fallback below. |
+| `map: built-in (not fetched yet)` | The state before an entry's first fetch. |
+| `map: API - N blocks (world X, version Y)` | The API map was used, and the parser kept N blocks. |
+| `map: built-in (the API gave no map for world X)` | The fallback below. |
 
 The **built-in fallback** is step 1's hardcoded house scene.
 It is used when `mapget` fails (for example API code `1404`,
@@ -465,7 +465,7 @@ A block is one object in the map's `objects` array:
 ```json
 {"id": "frontdoor", "type": "box",
  "position": [0, 1.1, -3.5], "size": [1.2, 2.2, 0.18],
- "colour": [146, 102, 64], "label": "deur",
+ "colour": [146, 102, 64], "label": "door",
  "fields": {"slidespeed": 2},
  "script": "function onApproach() { ... }"}
 ```
@@ -526,8 +526,7 @@ must not take a whole world down:
 - Only a document that is **not JSON at all** (or whose `objects`
   is not an array) fails as a whole. The client then falls back to
   the built-in house, and the debug line in the client window says
-  so (`kaart: ingebouwd ...` — the client's on-screen texts are
-  Dutch).
+  so (`map: built-in ...`).
 - A document **without** an `objects` key is valid: it simply
   gives an empty scene (0 blocks), not an error.
 
@@ -606,9 +605,9 @@ can never hang or crash the client:
   visible, keeping its last colour, label and offset. The client
   keeps running and the other blocks are unaffected.
 - **The pause is shown.** The log gets a line
-  `script paused: blok <id>: <reason>`, and the client's debug
+  `script paused: block <id>: <reason>`, and the client's debug
   line (the second line in the client window) shows
-  ` - script gepauzeerd: blok <id>: <reason>`. Only the most
+  ` - script paused: block <id>: <reason>`. Only the most
   recent pause appears on the debug line; the log keeps them all.
   (In the design, the world's owner is also *notified* of a
   pause; in this client slice, the log and the debug line are
@@ -667,7 +666,7 @@ Map entry:
 ```json
 {"id": "frontdoor", "type": "box",
  "position": [0, 1.1, -3.5], "size": [1.2, 2.2, 0.18],
- "colour": [146, 102, 64], "label": "deur",
+ "colour": [146, 102, 64], "label": "door",
  "fields": {"slidespeed": 2},
  "script": "..."}
 ```
@@ -1006,8 +1005,8 @@ worth knowing:
 
 The client's debug line (the second line in the window)
 says which sky is overhead and, at `daynight`, the clock
-the sun is following: ` - lucht: dag/nacht 18:24` or
-` - lucht: ruimte` (the on-screen texts are Dutch).
+the sun is following: ` - sky: day/night 18:24` or
+` - sky: space`.
 
 ### 8.2 The sky
 
@@ -1118,8 +1117,8 @@ first file found wins, and a file found under a
 **built-in's name overrides the built-in**: drop a real
 photograph in as `textures/brick.png` and every brick
 block in every world wears it. The log tells you when a
-file serves: `step 6: texture 'brick' komt uit bestand
-...` (the client's log lines are Dutch), and whether its
+file serves: `step 6: texture 'brick' comes from file
+...`, and whether its
 normal map came from a `<name>_normal` file or was
 generated.
 
@@ -1132,7 +1131,7 @@ and `Brick` are all refused with one log line
 (`worldmap: block '<id>': invalid texture name ...`) and
 the block draws flat. A clean name that no folder
 answers draws flat too, with its own log line
-(`step 6: texture '<name>' niet gevonden ...`).
+(`step 6: texture '<name>' not found ...`).
 
 Images larger than **2048** pixels in a dimension are
 scaled down to fit before they are uploaded; anything
@@ -1154,14 +1153,14 @@ come back at a different hour.
 the client window. When a script has been paused it ends with:
 
 ```
- - script gepauzeerd: blok runaway: ...
+ - script paused: block runaway: ...
 ```
 
 The same message is in the log, with the reason after the block
 id:
 
 ```
-script paused: blok runaway: <reason>
+script paused: block runaway: <reason>
 ```
 
 **What `log()` output looks like, and where it goes.** The
@@ -1183,13 +1182,13 @@ text.
   level. The reason is in the log line.
 - *Script paused while playing* — an event ran over the 100 ms
   budget (an endless loop is the usual cause) or the script
-  threw an error. Read the reason after `blok <id>:`.
+  threw an error. Read the reason after `block <id>:`.
 - *Block not visible at all* — check the map entry first: an
   unknown `type` or a missing `position`, `size` or `colour`
   gets the entry skipped (the log line is
   `worldmap: block '<id>' skipped ...`). Then check the debug
-  line: `kaart: API - N blokken` means the map arrived and N
-  blocks were kept; `kaart: ingebouwd` means the whole map was
+  line: `map: API - N blocks` means the map arrived and N
+  blocks were kept; `map: built-in` means the whole map was
   rejected (not JSON, or no map published for that world) and
   you are looking at the built-in fallback house. (§2.8 explains
   the fetch and the fallback.)
@@ -1213,13 +1212,13 @@ text.
   (`worldmap: block '<id>': invalid texture name '<name>',
   flat colour used` — a path, a `..`, an uppercase letter),
   a clean name found no built-in and no file
-  (`step 6: texture '<name>' niet gevonden ...`), or the
+  (`step 6: texture '<name>' not found ...`), or the
   name is a built-in after all and the block's colour is
   doing the plainness. For a material:
   `worldmap: block '<id>': unknown material ... matte used`.
 - *The world looks dark or flat* — check the clock first:
   at night the sun is down by design, and the debug line
-  shows the time the sun follows (`lucht: dag/nacht
+  shows the time the sun follows (`sky: day/night
   18:24`). A world that should ignore the clock can pin
   the `space` sky instead (§8.2).
 - *A lamp does not light* — is its `intensity` above 0
@@ -1231,8 +1230,8 @@ text.
   glow; that is the `emissive` material's half of the job.
 - *No shadows* — at night there are none to cast (§8.1).
   By day, shadows only come from map blocks within ~48 m.
-  If the log carries `step 6: schaduwkaart niet
-  beschikbaar` at startup, the shadow map itself failed
+  If the log carries `step 6: shadow map not
+  available` at startup, the shadow map itself failed
   on this machine and the world runs without shadows.
 
 ---

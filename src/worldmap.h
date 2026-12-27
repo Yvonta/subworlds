@@ -16,7 +16,7 @@
  *      "colour": [196, 178, 150]},
  *     {"id": "frontdoor", "type": "box",
  *      "position": [0, 1.1, -3.5], "size": [1.2, 2.2, 0.18],
- *      "colour": [146, 102, 64], "label": "deur",
+ *      "colour": [146, 102, 64], "label": "door",
  *      "fields": {"slidespeed": 2},
  *      "script": "function onTick(dt) { ... }"}
  *   ]}

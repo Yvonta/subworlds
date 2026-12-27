@@ -9,7 +9,7 @@
 
 #define AUDIO_CAPTURECAPACITY AUDIO_SAMPLERATE /* one second */
 /* Thirty seconds per speaker (Dirk, step 2.2: the twelve
-   of step 2.1 "mag wel groter nog"): Axon synthesises clone
+   of step 2.1 "could be bigger still"): Axon synthesises clone
    speech per sentence and delivers a whole sentence's PCM
    in one burst, so the ring must hold a full sentence, not
    a realtime trickle - and a talkative clone sends several.

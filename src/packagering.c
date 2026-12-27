@@ -41,7 +41,7 @@ size_t PACKAGERING_AVAILABLEREAD(PACKAGERING *v)
 
 size_t PACKAGERING_AVAILABLEWRITE(PACKAGERING *v)
 {
-    // We laten altijd 1 package leeg om read/write pointer onderscheid te maken
+    // Always leave 1 package empty so the read and write pointers stay distinguishable
     return v->sizesamples - PACKAGERING_AVAILABLEREAD(v) - 1;
 }
 

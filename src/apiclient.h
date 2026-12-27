@@ -24,6 +24,20 @@
 #define APICLIENT_STAGELOGIN 1
 #define APICLIENT_STAGEUSERIDISSUE 2
 #define APICLIENT_STAGEMAPGET 3
+#define APICLIENT_STAGEWORLDLIST 4
+#define APICLIENT_STAGEWORLDSET 5
+
+/* One world of the worldlist answer: the id, the name the
+   Upworld list shows, and whether the world is public.
+   The list itself is the API's (world.c WORLD_WORLDLIST):
+   the worlds the logged-in account owns or is a member
+   of, ordered by id. */
+#define APICLIENT_MAXWORLDS 64
+typedef struct {
+    long long worldid;
+    char name[128];
+    BOOL ispublic;
+} APICLIENTWORLD;
 
 typedef struct {
     char endpoint[640];  /* apibaseurl + /appapi/v2 */
@@ -83,3 +97,45 @@ BOOL APICLIENT_MAPGET(APICLIENT *v, long long worldid, char **mapjson);
    for the protocol test, same contract as APICLIENT_MAPGET
    minus the call itself. */
 BOOL APICLIENT_PARSEMAPRESPONSE(APICLIENT *v, const char *json, char **mapjson);
+
+/* Lists the worlds the logged-in account can choose from
+   in the Upworld: the API's worldlist method, on the
+   session APICLIENT_LOGIN left in the client (the method
+   requires a login session - a client that never logged
+   in gets its 1401). On TRUE, worlds[0..*count) holds the
+   account's worlds in the API's order (by id); *count is
+   0 for an account with no worlds, which is not an error.
+   On FALSE, v->code and v->message carry the API's
+   answer. */
+BOOL APICLIENT_WORLDLIST(APICLIENT *v, APICLIENTWORLD *worlds, int maxworlds, int *count);
+
+/* The worldlist response parser, separate from the
+   transport for the protocol test, same contract as
+   APICLIENT_WORLDLIST minus the call itself. Entries
+   without a numeric id are skipped; the list is capped
+   at maxworlds. */
+BOOL APICLIENT_PARSEWORLDLISTRESPONSE(APICLIENT *v, const char *json,
+                                      APICLIENTWORLD *worlds, int maxworlds, int *count);
+
+/* The index of worldid in a parsed worldlist, or -1 when
+   it is not there - the Upworld's preselection looks the
+   configured worldid up with this. Pure. */
+int APICLIENT_WORLDFINDINDEX(const APICLIENTWORLD *worlds, int count, long long worldid);
+
+/* Sets the logged-in account's own world: the API's
+   worldset method, on the session APICLIENT_LOGIN left in
+   the client (the method requires a login session - a
+   client that never logged in gets its 1401). The API
+   moves users.worldid to the given world when the account
+   owns it or is a member of it (role not banned - the
+   worldlist rule); userresolve then lands the account in
+   that world, which is what makes an Upworld door choice
+   real. On FALSE, v->code and v->message carry the API's
+   answer (1403 no access, 1404 no such world). */
+BOOL APICLIENT_WORLDSET(APICLIENT *v, long long worldid);
+
+/* The worldset response parser, separate from the
+   transport for the protocol test, same contract as
+   APICLIENT_WORLDSET minus the call itself. On TRUE,
+   *worldid holds the world the API confirms it set. */
+BOOL APICLIENT_PARSEWORLDSETRESPONSE(APICLIENT *v, const char *json, long long *worldid);

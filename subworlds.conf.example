@@ -34,7 +34,11 @@ apikey=
 # userid Axon refuses the hello (409).
 userid=
 
-# The world the Upworld doorway points at (a label and the
-# map prefetch guess; the world you actually land in - and
-# whose map is drawn - is your API account's worldid).
+# The world the Upworld doors start on: after a login the
+# Upworld draws a door for every world your account owns
+# or belongs to and preselects this one's door; without a
+# login it is the single door's world. Stepping through a
+# door sets your account's worldid to that world first
+# (the API's worldset), so the world you land in - and
+# whose map is drawn - is the door you chose.
 worldid=1

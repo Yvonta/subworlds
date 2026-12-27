@@ -6,9 +6,19 @@
  *
  * The Upworld scene is the local 3D menu the Subworlds design
  * round settled on 2026-12-23: not an Axon world, no network,
- * no other participants - the player's own capsule, the
- * worlds below as floating choices, and Enter to step into
- * one. The world scene is the Axon client: hello on the
+ * no other participants - the player's own capsule, and the
+ * worlds as doors in the scene to step through. After a
+ * login the doors are the account's worlds (the API's
+ * worldlist: owned or member), one door each, labelled with
+ * the world's name; the configured worldid's door is
+ * preselected, and the account's current world wears a gold
+ * sphere. Clicking a door (or the arrow keys) selects it;
+ * clicking it again, or Enter, steps through: the client
+ * first sets the account's world with the API's worldset
+ * (on the login session), so the WELCOME that follows lands
+ * the player in the chosen world for real. Without a login
+ * (the config fallback) there is one door, for the
+ * configured world, and no worldset to call. The world scene is the Axon client: hello on the
  * websocket, the family home as a few wall boxes (step 1's
  * hardcoded layout), the other participants as capsules with
  * name labels, WASD + mouse movement sent as movement intent,
@@ -188,6 +198,31 @@ typedef struct {
     APICLIENT *api;
     WORLDMAP *map;
     SMARTSCRIPTS *scripts;
+
+    /* the Upworld doors: after a login, worldlist fills
+       worlds/worldcount with the worlds the account owns
+       or is a member of, and the Upworld draws one door
+       per world; worldselected is the door the selection
+       points at and choiceworldid its world. The
+       configured worldid preselects the door at first;
+       currentworldid is the account's world as last known
+       (the config at start, the WELCOME's world after a
+       landing, the worldset answer after a choice) and
+       wears the gold sphere. Choosing a door runs
+       worldset on the login session (choosepending defers
+       the blocking call until the frame is drawn, the
+       login scene's shape), so the landing that follows
+       is the chosen world. Without a list (the config
+       fallback has no session to list or set with)
+       worldcount stays 0 and the Upworld keeps its single
+       configured door, entering as steps 1-8 did. */
+    APICLIENTWORLD worlds[APICLIENT_MAXWORLDS];
+    int worldcount;
+    int worldselected;
+    long long choiceworldid;
+    long long currentworldid;
+    BOOL worldsloaded;
+    BOOL choosepending;
 
     /* step 5: one raylib Model per block (blockmodels runs
        parallel to map->blocks; blockmodelused marks the

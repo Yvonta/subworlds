@@ -16,7 +16,7 @@ struct WEBSOCKETCLIENT {
     int is_connected;
     int force_exit;
     
-    // Interne verzendbuffer om LWS_PRE padding te garanderen
+    // Internal send buffer, to guarantee the LWS_PRE padding
     unsigned char send_buf[LWS_PRE + 4096];
     size_t pending_send_len;
     
@@ -51,23 +51,23 @@ static void WEBSOCKETCLIENT_DISPATCH(void *user, BUSPACKAGE *bp)
     }
 }
 
-// Interne libwebsockets callback
+// Internal libwebsockets callback
 static int WEBSOCKETCLIENT_CALLBACK(struct lws *wsi, enum lws_callback_reasons reason,
                               void *user, void *in, size_t len)
 {
     WEBSOCKETCLIENT *v = (WEBSOCKETCLIENT *)lws_context_user(lws_get_context(wsi));
     (void)user;
 
-    // Als de clientinstantie is meegegeven via de wsi user data of context user data:
-    // In deze opzet slaan we de client pointer op in de context user data of via wsi user per protocol.
-    // Voor flexibiliteit halen we 'client' op via de context user data hieronder ingesteld.
+    // The client instance comes in through the context user data:
+    // this setup stores the client pointer there (set below), rather
+    // than in the per-protocol wsi user data.
     
     switch (reason) {
         case LWS_CALLBACK_CLIENT_ESTABLISHED:
             if(v)
             {
                 v->stats.established++;
-                E("[LWS Client] Verbinding tot stand gekomen");
+                E("[LWS Client] Connection established");
                 // Mark connected first: SENDHELLO refuses to queue
                 // on a connection that is not live yet, which is
                 // why the hello was never sent before this fix.
@@ -146,13 +146,13 @@ static int WEBSOCKETCLIENT_CALLBACK(struct lws *wsi, enum lws_callback_reasons r
               v->stats.writablems += WEBSOCKETCLIENT_NOWMS() - writablestart;
               if(sendfailed)
               {
-                return -1; // Verbinding sluiten bij schrijffout
+                return -1; // Close the connection on a write error
               }
             }
             break;
 
         case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
-            E("[LWS Client] Verbindingsfout: %s", (in ? (char *)in : "(geen reden)"));
+            E("[LWS Client] Connection error: %s", (in ? (char *)in : "(no reason)"));
             if(v)
             {
               v->stats.connerrors++;
@@ -165,7 +165,7 @@ static int WEBSOCKETCLIENT_CALLBACK(struct lws *wsi, enum lws_callback_reasons r
             {
                 v->stats.closed++;
                 v->is_connected = 0;
-                E("[LWS Client] Verbinding gesloten");
+                E("[LWS Client] Connection closed");
                 if(v->config.on_close) 
                 {
                   v->config.on_close(v->config.user_data);
@@ -236,11 +236,11 @@ WEBSOCKETCLIENT *WEBSOCKETCLIENT_CREATE(const WEBSOCKETCLIENTCONFIG *config)
     struct lws_context_creation_info info;
     memset(&info, 0, sizeof(info));
 
-    info.port = CONTEXT_PORT_NO_LISTEN; // Wij luisteren niet, wij zijn client
+    info.port = CONTEXT_PORT_NO_LISTEN; // We do not listen; we are the client
     info.protocols = protocols;
     info.gid = -1;
     info.uid = -1;
-    info.user = client; // Koppel client struct aan context user data
+    info.user = client; // Attach the client struct to the context user data
     info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
     
 #if defined(PLATFORM_ANDROID)    
@@ -253,24 +253,24 @@ if (!ca_raw)
   return NULL;
 }
 
-// mbedTLS wil een PEM-string met afsluitende NUL
+// mbedTLS wants a PEM string with a terminating NUL
 unsigned char *ca_pem = malloc(ca_size + 1);
 memcpy(ca_pem, ca_raw, ca_size);
 ca_pem[ca_size] = '\0';
 UnloadFileData(ca_raw);
 
 info.client_ssl_ca_mem     = ca_pem;
-info.client_ssl_ca_mem_len = ca_size + 1;   // inclusief de NUL
+info.client_ssl_ca_mem_len = ca_size + 1;   // including the NUL
 #endif    
     
 
-    // In WEBSOCKETCLIENT_CREATE, vlak voor lws_create_context(&info):
+    // In WEBSOCKETCLIENT_CREATE, just before lws_create_context(&info):
     lws_set_log_level(LLL_ERR | LLL_WARN /*| LLL_NOTICE | LLL_INFO | LLL_CLIENT*/, WEBSOCKETCLIENT_LOGEMIT); 
 
     client->context = lws_create_context(&info);
     if(!client->context) 
     {
-        E("[LWS Client] Kan LWS context niet aanmaken\n");
+        E("[LWS Client] Could not create the LWS context\n");
         free(client);
         return NULL;
     }
@@ -292,7 +292,7 @@ info.client_ssl_ca_mem_len = ca_size + 1;   // inclusief de NUL
     } 
     else if(client->config.use_ssl == 2) 
     {
-        // Handig voor lokale development met self-signed certificaten
+        // Handy for local development with self-signed certificates
         ccinfo.ssl_connection = LCCSCF_USE_SSL | LCCSCF_ALLOW_SELFSIGNED | LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK;
     } 
     else 
@@ -303,15 +303,15 @@ info.client_ssl_ca_mem_len = ca_size + 1;   // inclusief de NUL
     // Step 1.2: name the target in the (timestamped) log, so
     // a freeze's terminal lines show where the client was
     // headed. Host and port only - never the credentials.
-    E("[LWS Client] Verbinden met %s:%d",
-      client->config.host ? client->config.host : "(geen host)",
+    E("[LWS Client] Connecting to %s:%d",
+      client->config.host ? client->config.host : "(no host)",
       client->config.port);
 
     client->wsi = lws_client_connect_via_info(&ccinfo);
     if(!client->wsi)
     {
-        E("[LWS Client] Initiële verbindingsopzet mislukt\n");
-        // Context blijft bestaan, connectie kan later opnieuw geprobeerd worden
+        E("[LWS Client] Initial connection setup failed\n");
+        // The context stays alive; the connection can be retried later
     }
 
     return client;
@@ -324,19 +324,25 @@ void WEBSOCKETCLIENT_DESTROY(WEBSOCKETCLIENT *v)
       return;
     }
 
-    // Normal shutdown: say bye (type 6, empty payload) before
-    // the socket goes away, and give the service loop a short
-    // chance to flush it.
+    // Normal shutdown: say bye (type 6, empty payload)
+    // before the socket goes away. SENDBYE writes it
+    // directly with lws_write, so the bytes are handed
+    // over the moment it returns - no servicing is
+    // needed to flush it, and teardown must NOT service
+    // the socket: on Dirk's libwebsockets build a service
+    // call with a short timeout can wait for an event
+    // instead of returning when the timeout lapses (the
+    // step 1.1 lesson - one lws_service(..., 0) call once
+    // blocked 24,985 ms), and once the peer has closed
+    // there may be no event left to wake it. A flush loop
+    // of ten such calls here froze the client on leaving
+    // a world (2026-12-27: the map teardown and the
+    // "[LWS Client] Connection closed" line printed, then
+    // the window hung in this loop). lws_context_destroy
+    // closes the connection on its own.
     if(v->is_connected && v->wsi)
     {
       WEBSOCKETCLIENT_SENDBYE(v);
-      if(v->context)
-      {
-        for(int i = 0; i < 10; i++)
-        {
-          lws_service(v->context, 10);
-        }
-      }
       v->is_connected = 0;
     }
 
@@ -379,22 +385,22 @@ int WEBSOCKETCLIENT_SEND(WEBSOCKETCLIENT *v, BUSPACKAGE *bp)
 {
     if (!v || !bp || !v->wsi || !v->is_connected) return -1;
 
-    // 1. Maak een buffer aan met ruimte voor LWS_PRE headers + onze BUSPACKAGE
+    // 1. Make a buffer with room for the LWS_PRE headers + our BUSPACKAGE
     unsigned char send_buf[LWS_PRE + sizeof(BUSPACKAGE)];
     memset(send_buf, 0, sizeof(send_buf));
 
-    // 2. Kopieer het pakket direct ná de LWS_PRE ruimte in de buffer
+    // 2. Copy the package directly after the LWS_PRE room in the buffer
     memcpy(&send_buf[LWS_PRE], bp, sizeof(BUSPACKAGE));
 
-    // 3. Stuur het weg als een binair WebSocket-pakket
+    // 3. Send it away as a binary WebSocket package
     int n = lws_write(v->wsi, &send_buf[LWS_PRE], sizeof(BUSPACKAGE), LWS_WRITE_BINARY);
 
     if (n < 0) {
-        E("Fout bij het verzenden van pakket via WebSocket!");
+        E("Error sending a package over the WebSocket!");
         return -1;
     }
 
-    return n; // Geeft het aantal verzonden bytes terug
+    return n; // Returns the number of bytes sent
 }
 
 int WEBSOCKETCLIENT_SENDCHAT(WEBSOCKETCLIENT *v, char *msg)

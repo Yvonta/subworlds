@@ -30,7 +30,7 @@ typedef struct {
     char apibaseurl[512]; /* Yvonta API base URL; /appapi/v2 is appended */
     char apikey[512];   /* application Api-Token for API calls and the Axon hello */
     char userid[512];   /* fallback userid login token; normally issued after login */
-    long long worldid;  /* the world the Upworld choice points at (doorway label + map prefetch only - the world a player lands in, and whose map is drawn, is the API account's worldid) */
+    long long worldid;  /* the world the Upworld doors start on: it preselects a door after a login (and is the single door's world until a login lists the account's worlds). Stepping through a door sets the API account's worldid to the door's world first (worldset), so the landing follows the choice; the map drawn is the landed world's */
 } CONFIG;
 
 /* Reads the file at path (may be NULL or missing), then the

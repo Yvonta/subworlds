@@ -270,11 +270,11 @@ static char *APICLIENT_POSTSIZED(APICLIENT *v, const char *method, cJSON *params
     }
     else if(rc != CURLE_OK)
     {
-      APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+      APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     }
     else
     {
-      APICLIENT_SETERROR(v, -1, "De API gaf geen bruikbaar antwoord");
+      APICLIENT_SETERROR(v, -1, "The API gave no usable answer");
     }
 
     curl_slist_free_all(headers);
@@ -282,7 +282,7 @@ static char *APICLIENT_POSTSIZED(APICLIENT *v, const char *method, cJSON *params
   }
   else
   {
-    APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+    APICLIENT_SETERROR(v, -1, "Cannot reach the API");
   }
 
   memset(body, 0, strlen(body));
@@ -357,7 +357,7 @@ BOOL APICLIENT_LOGIN(APICLIENT *v, const char *email, const char *password)
   cJSON *loginparams = cJSON_CreateObject();
   if(!loginparams)
   {
-    APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+    APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     return FALSE;
   }
   cJSON_AddStringToObject(loginparams, "email", email);
@@ -367,7 +367,7 @@ BOOL APICLIENT_LOGIN(APICLIENT *v, const char *email, const char *password)
   {
     if(v->code == 0)
     {
-      APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+      APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     }
     return FALSE;
   }
@@ -383,7 +383,7 @@ BOOL APICLIENT_LOGIN(APICLIENT *v, const char *email, const char *password)
   cJSON *issueparams = cJSON_CreateObject();
   if(!issueparams)
   {
-    APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+    APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     return FALSE;
   }
   cJSON_AddNumberToObject(issueparams, "targetid", (double)v->accountid);
@@ -392,7 +392,7 @@ BOOL APICLIENT_LOGIN(APICLIENT *v, const char *email, const char *password)
   {
     if(v->code == 0)
     {
-      APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+      APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     }
     v->stage = APICLIENT_STAGEUSERIDISSUE;
     return FALSE;
@@ -460,7 +460,7 @@ BOOL APICLIENT_MAPGET(APICLIENT *v, long long worldid, char **mapjson)
   cJSON *params = cJSON_CreateObject();
   if(!params)
   {
-    APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+    APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     return FALSE;
   }
   cJSON_AddNumberToObject(params, "worldid", (double)worldid);
@@ -469,12 +469,191 @@ BOOL APICLIENT_MAPGET(APICLIENT *v, long long worldid, char **mapjson)
   {
     if(v->code == 0)
     {
-      APICLIENT_SETERROR(v, -1, "Kan de API niet bereiken");
+      APICLIENT_SETERROR(v, -1, "Cannot reach the API");
     }
     v->stage = APICLIENT_STAGEMAPGET;
     return FALSE;
   }
   BOOL ok = APICLIENT_PARSEMAPRESPONSE(v, answer, mapjson);
+  free(answer);
+  return ok;
+}
+
+BOOL APICLIENT_PARSEWORLDLISTRESPONSE(APICLIENT *v, const char *json,
+                                      APICLIENTWORLD *worlds, int maxworlds, int *count)
+{
+  if(count)
+  {
+    *count = 0;
+  }
+  if(!v || !json || !worlds || maxworlds <= 0 || !count)
+  {
+    return FALSE;
+  }
+  v->stage = APICLIENT_STAGEWORLDLIST;
+
+  cJSON *root = cJSON_Parse(json);
+  if(!root)
+  {
+    APICLIENT_SETERROR(v, -1, "API answer could not be read");
+    return FALSE;
+  }
+
+  BOOL ok = FALSE;
+  cJSON *data = APICLIENT_RESULTDATA(v, root);
+  if(data)
+  {
+    cJSON *list = cJSON_GetObjectItemCaseSensitive(data, "worlds");
+    if(list && cJSON_IsArray(list))
+    {
+      int found = 0;
+      cJSON *entry = NULL;
+      cJSON_ArrayForEach(entry, list)
+      {
+        if(found >= maxworlds)
+        {
+          break;
+        }
+        cJSON *id = cJSON_GetObjectItemCaseSensitive(entry, "id");
+        if(!id || !cJSON_IsNumber(id))
+        {
+          continue;
+        }
+        worlds[found].worldid = (long long)id->valuedouble;
+        APICLIENT_COPYSTRING(entry, "name", worlds[found].name, sizeof(worlds[found].name));
+        cJSON *ispublic = cJSON_GetObjectItemCaseSensitive(entry, "public");
+        worlds[found].ispublic = ispublic && cJSON_IsNumber(ispublic) && ispublic->valuedouble != 0
+                                 ? TRUE : FALSE;
+        found++;
+      }
+      *count = found;
+      ok = TRUE;
+    }
+    else
+    {
+      APICLIENT_SETERROR(v, -1, "API worldlist answer has no worlds");
+    }
+  }
+
+  cJSON_Delete(root);
+  return ok;
+}
+
+BOOL APICLIENT_WORLDLIST(APICLIENT *v, APICLIENTWORLD *worlds, int maxworlds, int *count)
+{
+  if(count)
+  {
+    *count = 0;
+  }
+  if(!v || !worlds || maxworlds <= 0 || !count)
+  {
+    return FALSE;
+  }
+  v->stage = APICLIENT_STAGEWORLDLIST;
+
+  cJSON *params = cJSON_CreateObject();
+  if(!params)
+  {
+    APICLIENT_SETERROR(v, -1, "Cannot reach the API");
+    return FALSE;
+  }
+  char *answer = APICLIENT_POST(v, "worldlist", params);
+  if(!answer)
+  {
+    if(v->code == 0)
+    {
+      APICLIENT_SETERROR(v, -1, "Cannot reach the API");
+    }
+    v->stage = APICLIENT_STAGEWORLDLIST;
+    return FALSE;
+  }
+  BOOL ok = APICLIENT_PARSEWORLDLISTRESPONSE(v, answer, worlds, maxworlds, count);
+  free(answer);
+  return ok;
+}
+
+int APICLIENT_WORLDFINDINDEX(const APICLIENTWORLD *worlds, int count, long long worldid)
+{
+  if(!worlds)
+  {
+    return -1;
+  }
+  for(int i = 0; i < count; i++)
+  {
+    if(worlds[i].worldid == worldid)
+    {
+      return i;
+    }
+  }
+  return -1;
+}
+
+BOOL APICLIENT_PARSEWORLDSETRESPONSE(APICLIENT *v, const char *json, long long *worldid)
+{
+  if(worldid)
+  {
+    *worldid = 0;
+  }
+  if(!v || !json || !worldid)
+  {
+    return FALSE;
+  }
+  v->stage = APICLIENT_STAGEWORLDSET;
+
+  cJSON *root = cJSON_Parse(json);
+  if(!root)
+  {
+    APICLIENT_SETERROR(v, -1, "API answer could not be read");
+    return FALSE;
+  }
+
+  BOOL ok = FALSE;
+  cJSON *data = APICLIENT_RESULTDATA(v, root);
+  if(data)
+  {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(data, "worldid");
+    if(item && cJSON_IsNumber(item) && item->valuedouble > 0)
+    {
+      *worldid = (long long)item->valuedouble;
+      ok = TRUE;
+    }
+    else
+    {
+      APICLIENT_SETERROR(v, -1, "API worldset answer has no worldid");
+    }
+  }
+
+  cJSON_Delete(root);
+  return ok;
+}
+
+BOOL APICLIENT_WORLDSET(APICLIENT *v, long long worldid)
+{
+  if(!v)
+  {
+    return FALSE;
+  }
+  v->stage = APICLIENT_STAGEWORLDSET;
+
+  cJSON *params = cJSON_CreateObject();
+  if(!params)
+  {
+    APICLIENT_SETERROR(v, -1, "Cannot reach the API");
+    return FALSE;
+  }
+  cJSON_AddNumberToObject(params, "worldid", (double)worldid);
+  char *answer = APICLIENT_POST(v, "worldset", params);
+  if(!answer)
+  {
+    if(v->code == 0)
+    {
+      APICLIENT_SETERROR(v, -1, "Cannot reach the API");
+    }
+    v->stage = APICLIENT_STAGEWORLDSET;
+    return FALSE;
+  }
+  long long confirmed = 0;
+  BOOL ok = APICLIENT_PARSEWORLDSETRESPONSE(v, answer, &confirmed);
   free(answer);
   return ok;
 }

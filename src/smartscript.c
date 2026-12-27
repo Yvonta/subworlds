@@ -359,7 +359,7 @@ static void SMARTSCRIPT_PAUSE(SMARTSCRIPTS *v, SMARTSCRIPTBLOCK *script, const c
   }
   block->scriptpaused = TRUE;
   v->pausedcount++;
-  snprintf(v->lasterror, sizeof(v->lasterror), "blok %.40s: %.200s", block->id, reason);
+  snprintf(v->lasterror, sizeof(v->lasterror), "block %.40s: %.200s", block->id, reason);
   E("script paused: %s", v->lasterror);
 }
 

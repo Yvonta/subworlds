@@ -144,6 +144,13 @@ endif()
 
 # Protocol test: the buspackage helpers against Axon-shaped
 # frames, no window needed. Build with -DSUBWORLDS_TESTS=ON.
+# The websocketclient joins it against the fake libwebsockets
+# in tests/stubs (that directory comes FIRST in the test
+# target's includes, so <libwebsockets.h> resolves to the
+# stub there - the real client target above keeps the real
+# library). The stub exists for the teardown regression:
+# DESTROY must never service the socket (the 2026-12-27
+# exit freeze).
 option(SUBWORLDS_TESTS "Build the protocol test" OFF)
 if(SUBWORLDS_TESTS)
   add_executable(test_protocol
@@ -157,12 +164,15 @@ if(SUBWORLDS_TESTS)
     src/smartscript.c
     src/daylight.c
     src/physics.c
+    src/websocketclient.c
+    src/packagering.c
     src/commons.c
     src/linkedlist.c
     src/log.c
+    tests/stubs/lwsstub.c
     ${QUICKJS_SOURCES}
   )
-  target_include_directories(test_protocol PRIVATE src third_party/miniaudio third_party/quickjs ${CJSON_INCLUDE_DIR} ${LWS_INCLUDE_DIR} ${SUBWORLDS_CURL_INCLUDE_DIRS})
+  target_include_directories(test_protocol PRIVATE tests/stubs src third_party/miniaudio third_party/quickjs ${CJSON_INCLUDE_DIR} ${LWS_INCLUDE_DIR} ${SUBWORLDS_CURL_INCLUDE_DIRS})
   target_compile_options(test_protocol PRIVATE -Wall -Wextra)
   target_link_libraries(test_protocol PRIVATE ${CJSON_LIBRARY} ${SUBWORLDS_CURL_LIBRARIES} Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()

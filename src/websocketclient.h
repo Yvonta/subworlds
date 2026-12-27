@@ -14,7 +14,7 @@
 #include "streambuffer.h"
 
 
-// Callback functies voor gebeurtenissen
+// Callback functions for events
 typedef void (*lws_client_connect_cb)(void *user_data);
 typedef void (*lws_client_close_cb)(void *user_data);
 
@@ -22,7 +22,7 @@ typedef struct {
     const char *host;
     int port;
     const char *path;
-    int use_ssl; // 0 = geen SSL, 1 = SSL/WSS, 2 = SSL met zelf-getekend certificaat negeren
+    int use_ssl; // 0 = no SSL, 1 = SSL/WSS, 2 = SSL, ignore a self-signed certificate
     const char *apikey; // Hello credentials (aura.conf: PERSONACLIENT_APIKEY)
     const char *userid; // Hello credentials (aura.conf: PERSONACLIENT_USERID)
     void *user_data;
@@ -52,18 +52,18 @@ typedef struct {
     int connerrors;         /* CLIENT_CONNECTION_ERROR events */
 } WEBSOCKETCLIENTSTATS;
 
-// API functies
+// API functions
 WEBSOCKETCLIENT *WEBSOCKETCLIENT_CREATE(const WEBSOCKETCLIENTCONFIG *config);
 void WEBSOCKETCLIENT_DESTROY(WEBSOCKETCLIENT *client);
 
-// Start de service loop (blokkerend of per iteratie aan te roepen via timeout_ms)
+// Run the service loop (blocking, or call it per iteration with timeout_ms)
 int WEBSOCKETCLIENT_SERVICE(WEBSOCKETCLIENT *client, int timeout_ms);
 
-// Kopieer de diagnostiek-tellers naar out en zet ze op nul,
-// zodat elke take het venster sinds de vorige dekt.
+// Copy the diagnostics counters to out and zero them,
+// so every take covers the window since the previous one.
 void WEBSOCKETCLIENT_TAKESTATS(WEBSOCKETCLIENT *v, WEBSOCKETCLIENTSTATS *out);
 
-// Verstuur data over de websocket
+// Send data over the websocket
 
 //int WEBSOCKETCLIENT_SEND(WEBSOCKETCLIENT *client, const unsigned char *data, size_t len, enum lws_write_protocol protocol);
 int WEBSOCKETCLIENT_SEND(WEBSOCKETCLIENT *v, BUSPACKAGE *bp);
