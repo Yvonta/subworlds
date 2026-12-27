@@ -25,6 +25,7 @@
  */
 
 typedef struct {
+    char path[512];     /* the config file's own path, as given (step 6: the external-texture lookup searches beside it) */
     char axonurl[512];  /* Axon WebSocket endpoint, ws:// or wss:// */
     char apibaseurl[512]; /* Yvonta API base URL; /appapi/v2 is appended */
     char apikey[512];   /* application Api-Token for API calls and the Axon hello */

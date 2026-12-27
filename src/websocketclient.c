@@ -506,7 +506,7 @@ int WEBSOCKETCLIENT_SENDEND(WEBSOCKETCLIENT *v)
     return sizeof(BUSPACKAGE);
 }
 
-int WEBSOCKETCLIENT_SENDMOVEMENT(WEBSOCKETCLIENT *v, float inputx, float inputz, float heading, int state)
+int WEBSOCKETCLIENT_SENDMOVEMENT(WEBSOCKETCLIENT *v, float inputx, float inputz, float heading, int state, bool jump)
 {
     if (!v || !v->wsi || !v->is_connected || !v->rb) return -1;
 
@@ -538,12 +538,20 @@ int WEBSOCKETCLIENT_SENDMOVEMENT(WEBSOCKETCLIENT *v, float inputx, float inputz,
 
     // Movement intent only: Axon owns the position and
     // integrates this steering input on its 10 Hz tick.
+    // The jump flag rides in reserved[0] (buspackage.h):
+    // set only in the first intent after the jump key
+    // went down; Axon latches it until its tick consumes
+    // it. An older Axon ignores the byte entirely.
     BUSPACKAGEMOVEINPUT movement;
     memset(&movement, 0, sizeof(BUSPACKAGEMOVEINPUT));
     movement.inputx = inputx;
     movement.inputz = inputz;
     movement.heading = heading;
     movement.state = (uint8_t)state;
+    if (jump)
+    {
+        movement.reserved[0] |= BUSPACKAGEINPUTFLAG_JUMP;
+    }
 
     memcpy(bp->payload, &movement, bp->payloadlen);
 

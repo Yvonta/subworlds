@@ -47,6 +47,8 @@ CONFIG *CONFIG_CREATE(const char *path)
     CONFIG *v = (CONFIG *)calloc(1, sizeof(CONFIG));
     if (!v) return NULL;
 
+    if (path) copy_str(v->path, (int)sizeof(v->path), path);
+
     /* defaults: Dirk's local Axon (his local stack runs Axon
        on 17903, not the design default), no credentials (the
        Upworld still opens; entering a world refuses politely

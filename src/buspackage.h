@@ -70,6 +70,16 @@ typedef struct __attribute__((packed)) buspackagemoveinput {
   uint8_t reserved[3];
 } BUSPACKAGEMOVEINPUT;
 
+/* Movement intent flags, carried in
+   BUSPACKAGEMOVEINPUT.reserved[0]. JUMP is set only in
+   the intent that follows the jump key going down (the
+   Subworlds client latches the keypress and sets it in
+   the next intent it sends). Senders that predate the
+   flag zero reserved, so their participants simply never
+   jump; receivers that predate it ignore the byte. The
+   remaining reserved bits and bytes stay zero. */
+#define BUSPACKAGEINPUTFLAG_JUMP 0x01
+
 /* Type 4, server -> client: a nearby update is a uint32 count
    followed by that many of these states, nearest first. */
 typedef struct __attribute__((packed)) buspackagemovestate {

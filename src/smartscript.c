@@ -190,6 +190,99 @@ static JSValue SMARTSCRIPT_SETROTATION(JSContext *ctx, JSValueConst this_val, in
   return JS_UNDEFINED;
 }
 
+/* Step 6: the block as a point light, driven from a
+   script - setLight(r, g, b) turns the block into a
+   light of that colour (0-255, like setColour) at the
+   default strength; two optional arguments follow the
+   map's own shape: setLight(r, g, b, intensity, range),
+   intensity 0-4 (0 switches the light off) and range in
+   metres. Values clamp exactly like the map parser's,
+   so a script and a map entry can never disagree about
+   what a number means. */
+static JSValue SMARTSCRIPT_SETLIGHT(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val;
+  WORLDMAPBLOCK *block = SMARTSCRIPT_BLOCK(ctx);
+  if(block && argc >= 3)
+  {
+    int32_t channels[3] = {0, 0, 0};
+    for(int i = 0; i < 3; i++)
+    {
+      JS_ToInt32(ctx, &channels[i], argv[i]);
+      if(channels[i] < 0) channels[i] = 0;
+      if(channels[i] > 255) channels[i] = 255;
+    }
+    block->lightr = (float)channels[0] / 255.0f;
+    block->lightg = (float)channels[1] / 255.0f;
+    block->lightb = (float)channels[2] / 255.0f;
+    block->lightintensity = 1.0f;
+    block->lightrange = 6.0f;
+    block->haslight = TRUE;
+    if(argc >= 4)
+    {
+      double intensity = 0;
+      JS_ToFloat64(ctx, &intensity, argv[3]);
+      if(isfinite(intensity))
+      {
+        if(intensity < 0.0) intensity = 0.0;
+        if(intensity > 4.0) intensity = 4.0;
+        block->lightintensity = (float)intensity;
+      }
+    }
+    if(argc >= 5)
+    {
+      double range = 0;
+      JS_ToFloat64(ctx, &range, argv[4]);
+      if(isfinite(range))
+      {
+        if(range < 0.5) range = 0.5;
+        if(range > 30.0) range = 30.0;
+        block->lightrange = (float)range;
+      }
+    }
+  }
+  return JS_UNDEFINED;
+}
+
+/* getLight() -> [r, g, b, intensity, range], the colour
+   back in 0-255 like getColour gives it. A block that
+   is not a light answers an empty array. */
+static JSValue SMARTSCRIPT_GETLIGHT(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val; (void)argc; (void)argv;
+  WORLDMAPBLOCK *block = SMARTSCRIPT_BLOCK(ctx);
+  JSValue array = JS_NewArray(ctx);
+  if(!block || !block->haslight)
+  {
+    return array;
+  }
+  JS_SetPropertyUint32(ctx, array, 0, JS_NewInt32(ctx, (int)(block->lightr * 255.0f + 0.5f)));
+  JS_SetPropertyUint32(ctx, array, 1, JS_NewInt32(ctx, (int)(block->lightg * 255.0f + 0.5f)));
+  JS_SetPropertyUint32(ctx, array, 2, JS_NewInt32(ctx, (int)(block->lightb * 255.0f + 0.5f)));
+  JS_SetPropertyUint32(ctx, array, 3, JS_NewFloat64(ctx, block->lightintensity));
+  JS_SetPropertyUint32(ctx, array, 4, JS_NewFloat64(ctx, block->lightrange));
+  return array;
+}
+
+/* Step 6: the local time of day as a number - hours in
+   [0, 24), 18.5 for half past six in the evening. The
+   world's time is the family timezone (the machine's
+   local time, decision 37), the same clock daylight.c
+   drives the sun with, so a script that switches its
+   lamp on when timeOfDay() passes 18 agrees with the
+   sky outside. now() cannot serve this: it counts
+   seconds since the world was entered. */
+static JSValue SMARTSCRIPT_TIMEOFDAY(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+  (void)this_val; (void)argc; (void)argv;
+  (void)ctx;
+  time_t now = time(NULL);
+  struct tm local;
+  localtime_r(&now, &local);
+  double hours = (double)local.tm_hour + (double)local.tm_min / 60.0 + (double)local.tm_sec / 3600.0;
+  return JS_NewFloat64(ctx, hours);
+}
+
 static JSValue SMARTSCRIPT_NOWFUNCTION(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
   (void)this_val; (void)argc; (void)argv;
@@ -330,6 +423,12 @@ static void SMARTSCRIPT_REGISTERAPI(JSContext *ctx)
                     JS_NewCFunction(ctx, SMARTSCRIPT_GETROTATION, "getRotation", 0));
   JS_SetPropertyStr(ctx, global, "setRotation",
                     JS_NewCFunction(ctx, SMARTSCRIPT_SETROTATION, "setRotation", 3));
+  JS_SetPropertyStr(ctx, global, "setLight",
+                    JS_NewCFunction(ctx, SMARTSCRIPT_SETLIGHT, "setLight", 3));
+  JS_SetPropertyStr(ctx, global, "getLight",
+                    JS_NewCFunction(ctx, SMARTSCRIPT_GETLIGHT, "getLight", 0));
+  JS_SetPropertyStr(ctx, global, "timeOfDay",
+                    JS_NewCFunction(ctx, SMARTSCRIPT_TIMEOFDAY, "timeOfDay", 0));
   JS_SetPropertyStr(ctx, global, "now",
                     JS_NewCFunction(ctx, SMARTSCRIPT_NOWFUNCTION, "now", 0));
   JS_SetPropertyStr(ctx, global, "log",

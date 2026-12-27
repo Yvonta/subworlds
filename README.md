@@ -1,4 +1,4 @@
-# Yvonta Subworlds — client, steps 1–4
+# Yvonta Subworlds — client, steps 1–8
 
 Dirk's own 3D world client in C, decided 2026-12-23 in the
 Subworlds design round: Subworlds gets its own project (Aura
@@ -821,14 +821,314 @@ headers (master and 5.5). What only Dirk's screen
 proves: the New York floor lies still while he
 walks.
 
+## Stap 6 — light, shadows, sky, normal maps, real textures (Dirk named it, 2026-12-26)
+
+Step 5's world was lit by three small look-shaders and
+a flat default. Dirk's step 6, in his words: a skybox,
+light and shadow, normal maps, and generated textures
+at a high resolution — external textures loaded as
+image files allowed. (Point 3 of the same list —
+bevels, new primitives, GLB models — and the avatars
+are explicitly later; this step does not touch them.)
+The rule of step 5 still carries: **the map only names
+things** — a sky name, a texture name, a light's
+numbers. No shader code, no image data and no file path
+ever arrives as map data.
+
+### One sun, with shadows
+
+Every block now draws through **one lighting shader**
+(`src/app.c`, in a plain and a water variant — the
+water UV wobble kept): a directional sun, an ambient
+term, and per-block point lights. What separated the
+materials in step 5 is per-draw uniforms of that one
+shader now (specular strength/power for metal and
+glass, an emissive factor, the normal-map switch), so
+matte, metal, glass, emissive and water all live under
+the same light.
+
+The sun follows **the time of day** — the system local
+time, which is the family timezone the design's world
+time means (decision 37). The math is a small pure
+module, `src/daylight.c`: the sun rises east at 06:00,
+stands highest at 12:00, sets west at 18:00, tilted a
+little south; its colour warms as it sinks; the ambient
+is a neutral grey by day and a low blue-grey at night,
+never pitch black. Every day is an equinox — no season,
+no latitude.
+
+**Shadows** come from a shadow map (raylib's own
+shadowmap shape, via rlgl): each frame the map's blocks
+are drawn once from the sun's point of view into a
+2048×2048 depth framebuffer — an orthographic box 96 m
+wide around the player — and the lit shader reads it
+back with 3×3 PCF filtering. The matrix that casts is
+the matrix that looks up, so the two passes cannot
+drift apart. Glass and water blocks do not cast (a
+solid shadow under glass would be a lie); the ground
+plane is a lit model now, so shadows fall on it and
+lamps pool on it; the fallback house and the other
+participants' capsules stay unlit, as before. At night
+the pass sleeps.
+
+### The sky
+
+The sky is a drawn **skybox**: a big sphere around the
+camera, shaded from its own direction — a gradient
+between the horizon and zenith colours `daylight.c`
+picks, the sun's disc and glow, and a procedural star
+field that fades in as the day fails. The map names it
+with one top-level field:
+
+```json
+{"sky": "daynight", "objects": [...]}
+```
+
+- `"daynight"` — the cycle above: day gradient, sunset
+  warmth, night darkness **with stars**. The default.
+- `"space"` — for other regions and planets: a fixed
+  black sky, the stars full on, a steady sun from a
+  fixed direction, no cycle.
+
+An unknown name falls back to `daynight` with one log
+line. The debug line says which sky is overhead:
+` - lucht: dag/nacht 18:24` (with the clock the sun
+follows) or ` - lucht: ruimte`. The Upworld and login
+scenes keep their own fixed look.
+
+### Block lights
+
+A block can be a lamp, with a `light` object in its
+map entry:
+
+```json
+"light": {"colour": [255, 200, 130], "intensity": 1.2, "range": 6}
+```
+
+`colour` is 0–255 (default a warm `[255, 200, 140]`),
+`intensity` 0–4 (default 1; **0 is a light that is
+off**), `range` in metres (default 6, clamped
+0.5–30). Every field is optional and clamps; a `light`
+that is not an object is ignored. The light sits at the
+block's centre (plus its script offset) and lights
+every lit surface around it — but not its own block:
+pair it with the `emissive` material for a lamp that
+also *looks* lit. At most **the nearest 8 lights**
+burn at once, re-picked per frame; a ninth lamp
+further away simply does not light until you walk
+closer.
+
+Scripts drive the same values with two new calls
+(§4 of the manual): `setLight(r, g, b [, intensity
+[, range]])` and `getLight()`, plus `timeOfDay()` —
+the local time in hours, `[0, 24)`, the same clock
+the sun follows (`now()` counts seconds since world
+entry and cannot serve dusk logic). So the porch lamp
+now actually lights the porch (§6.3 of the manual),
+and a lamp can switch itself on at dusk.
+
+### Textures at 1024, with normal maps
+
+The built-in textures are generated at **1024×1024**
+now — step 5's patterns with their measures scaled
+×4, so a named texture keeps its look and gains
+detail — with mipmaps and trilinear filtering. Each
+one also gets a **generated normal map**: the
+pattern's brightness is read as a height field and
+converted to tangent-space normals by the pure helper
+`COMMONS_NORMALFROMHEIGHT` (`src/commons.c`) — brick
+mortar sinks, stone stands proud, glass stays nearly
+flat. The lit shader perturbs its normals with the
+map, rebuilding the tangent frame from the position
+and UV derivatives, so cubes, spheres and hand-built
+meshes all work without tangents. It is an honest
+approximation: the relief follows the pattern (or, for
+a photograph, its light and shade), not authored
+depth.
+
+### External textures
+
+A texture name that is not built in may be an **image
+file**. The lookup runs once per name (hit or miss is
+cached) and searches, in order:
+
+1. a `textures/` folder **beside the config file**,
+2. a `textures/` folder **beside the executable**,
+3. a `textures/` folder in the **working directory** —
+
+`<name>.png` before `<name>.jpg` in each. A file found
+under a built-in's name **overrides the built-in**
+(drop a photograph in as `textures/brick.png`). The
+normal map is `<name>_normal.png|.jpg` in the same
+folder; without one, a normal map is generated from
+the image. Images over 2048 px in a dimension are
+scaled down to fit. The name rules are the parser's:
+a texture name is a **plain name, never a path** —
+lowercase letters, digits, `-` and `_`, never starting
+with `-` or `_`; `../secret`, `a/b`, `Brick` are
+refused with one log line and the block draws flat, as
+does a clean name no folder answers. The log says when
+a file serves: `step 6: texture 'brick' komt uit
+bestand ...`.
+
+### The demo seed
+
+`seed/lighting-demo.json` / `.sql` is a third tiny
+demo world (the other seeds are untouched): a stone
+ground slab and a brick wall under the moving sun, a
+lamp post whose lamp switches itself on at dusk and
+off at dawn (`timeOfDay` + `setLight`), a metal box
+for the sun's glint, a glass box, and a garden lamp
+that burns as a plain map light. Load it into its
+**own** world, like the mesh demo:
+
+```sh
+# set @worldid / @createdby at the top of the .sql first
+mariadb yvontaapi < seed/lighting-demo.sql
+```
+
+### Live test for step 6 (Dirk's machine)
+
+1. Rebuild as usual (`cmake --build build`). Load the
+   lighting demo into a fresh world (above), point
+   your account at it, and enter. It is daytime or
+   evening by your clock — the demo follows it.
+2. **The sun and the sky.** The debug line ends with
+   ` - lucht: dag/nacht HH:MM` — your local time. The
+   brick wall's mortar should sit visibly deeper than
+   the bricks when the sun is low; the metal box should
+   throw a glint as you walk past; every block throws
+   a shadow away from the sun. At noon the shadows are
+   short; towards 18:00 they stretch and warm.
+3. **The lamp.** The lamp post's label says `lamp off`
+   by day. It switches itself on at 17:30 (label
+   `lamp on`, the ball warm) and **pools light on the
+   ground around it**; the garden lamp at (-6, 4)
+   burns all day as a plain map light. To see the
+   switch without waiting: the lamp follows
+   `timeOfDay()`, so it answers to your system clock.
+4. **Night.** Enter after dark (or set the machine's
+   clock past 19:00): the sky goes dark **with stars**,
+   the world is lit by the ambient and the two lamps,
+   and there are no sun shadows. The family home and
+   New York behave the same way — every `daynight`
+   world follows the clock.
+5. **Space.** Give a test world `"sky": "space"` at
+   the top of its map (beside `objects`) and re-enter:
+   black sky, full stars at any hour, a steady sun.
+   The debug line says ` - lucht: ruimte`.
+6. **Your own texture.** Put a photo as
+   `textures/brick.png` beside your `subworlds.conf`
+   (a square photo works best), restart the client and
+   enter a world with brick blocks: they wear your
+   photo now — the log says `texture 'brick' komt uit
+   bestand`. Add `textures/brick_normal.png` beside it
+   and that is its relief; without it, the relief is
+   generated from the photo. A block with
+   `"texture": "sand-2"` and a `textures/sand-2.jpg`
+   beside the config shows a name that is nobody's
+   built-in.
+7. What only your screen can judge: everything visual
+   — shadow softness and acne, the normal maps' relief
+   direction, the star field, whether dusk *feels*
+   like dusk. None of it has been rendered on the
+   build VM (no raylib, no display); the math, the
+   parser and the scripts are pinned by the suite, the
+   pictures are yours to verdict.
+
+## Stap 8 — collision and gravity (Dirk named it, 2026-12-26)
+
+Step 7 was offered as a rendering night pack (bloom,
+emissive maps, fog) and Dirk picked this one instead:
+**physics**. Until now the player was a ghost — the
+local prediction integrated x/z and the height never
+changed after the spawn, so you walked through every
+wall, door and crate the maps draw, and other people's
+hearing (Axon's, distance-based) was the only thing
+that ever said where you were. Now the player has a
+body, in a new pure module, `src/physics.c`: an
+axis-aligned box **0.6 m across and 1.8 m tall** (half
+extent 0.3 — the same radius Axon's own `MAP_COLLIDE`
+uses, so client and server agree how wide a person is;
+the eye stays at 1.62 m).
+
+**What it collides with** is what you see: the map's
+blocks, at position + script offset. A box block
+exactly; a sphere or a mesh by its bounding box (a
+mesh's from its own vertices — the parser's `size` only
+holds the extents). Without a map, the built-in house's
+cubes are the colliders, the same list `APP_DRAWHOME`
+draws. Scripts tick before the input update, so the
+boxes always carry this frame's offsets: **the sliding
+front door is a wall while it is shut, and when it
+closes on you it pushes you out** along the smallest
+penetration — an exit that would push you under the
+world floor is never chosen, so nothing can crush or
+trap you.
+
+**The feel, in numbers** (all in `physics.h`): gravity
+**24 m/s²** (a game-feel value — real 9.8 feels like
+slow motion at walking scale), jump velocity **8 m/s**
+with **Space**, apex **≈1.33 m** — onto a crate or a
+low roof, never over a house wall; falling capped at
+40 m/s; a **step-up of 0.5 m** walks you up curbs and
+door steps without jumping, but not up a ledge.
+Movement resolves axis by axis (x, then z, then y) in
+substeps of at most 0.1 m, so a thin wall blocks even
+at run speed on a slow frame. Gravity also keeps
+working while the chat is open (no wish, no jump) —
+typing is no reason to hover. The intent sent to Axon
+gained exactly one thing later the same evening: the
+jump flag (below).
+
+**The broadcast now matches — except the door.** This
+step shipped with an honest limit: the physics was
+local, Axon's broadcast stayed at spawn height,
+unblocked by blocks. The Axon-side follow-up landed
+the same evening (2026-12-26): Axon compiles the same
+blocks, runs the same physics module over them (a
+server port with identical constants — the two copies
+must stay in sync), and the Space press rides the
+movement intent as a jump flag (bit 0 of the intent's
+first reserved byte; older Axons ignore it, older
+clients never set it). So other participants now see
+you standing on the roof, blocked by the crate,
+falling off the edge. **One divergence remains:
+scripted blocks.** A script's offset lives only in
+this client, so here the door slides and pushes you,
+while Axon collides against the door's static map
+position. Until server-side scripts exist, the door
+is the one thing the two sides can disagree about.
+
+### Live test (Dirk's machine)
+
+1. Build as usual and enter the family home. Walk
+   into the back wall: you stop at it. Stand in the
+   doorway and let the front door close on you: it
+   pushes you out instead of swallowing you.
+2. Load the step-6 lighting demo (`seed/lighting-demo`,
+   world 4) and walk into its brick wall — you stop.
+   **Space**-jump onto the metal box (1.2 m), from
+   there onto the glass box (1.8 m), then walk off the
+   edge: you fall and land on the ground.
+3. Walk into the lamp post: even the thin pole blocks
+   you now.
+4. With Axon rebuilt with the physics step and a
+   second client in the same world: jump onto the
+   glass box — the other client sees you up there, at
+   the right height, and sees you jump and fall. (The
+   sliding door is the known exception: it stands at
+   its map position for Axon.)
+
 ## What this is not yet
 
 No avatars or GLB, no world editing, one world choice
 in the Upworld. Smart blocks are slice 1 (see stap 4
-above for what is deliberately later), and step 5's
-surfaces are the built-in set only — a map cannot bring
-its own images or shaders. All of that is later steps,
-in the order Dirk names them.
+above for what is deliberately later). A map still
+cannot bring its own shaders, and its textures are
+names — the built-ins, or image files that live beside
+the client, never in the map (stap 6). All of that is
+later steps, in the order Dirk names them.
 
 ## Build and run (Dirk's machine)
 
@@ -902,7 +1202,24 @@ demo found.
   texture generator, the three built-in material
   shaders as GLSL strings, and the per-block Model
   build/draw/free path (`APP_BUILDMODELS`,
-  `APP_DRAWMAP`).
+  `APP_DRAWMAP`). Step 6 replaced the three look-shaders
+  with one unified lit shader (plus a water variant)
+  and added the shadow-map pass, the skybox, the
+  per-frame point-light collection and the
+  external-texture file cache here.
+- `src/daylight.c/.h` — new in step 6: the pure
+  time-of-day → sun/sky module (sun direction, sun and
+  ambient colours, horizon/zenith, star visibility for
+  an hour/minute, plus the fixed `space` sky). No raylib
+  dependency, so the suite pins it directly.
+- `src/physics.c/.h` — new in step 8: the pure local
+  body — an AABB player (0.6 × 1.8 m) moved through a
+  list of collision boxes with axis-separated
+  resolution, substepping, a 0.5 m step-up, gravity,
+  jumping and a push-out pass for blocks that move into
+  the player. No raylib or map dependency (app.c builds
+  the box list from the blocks), so the suite pins it
+  directly.
 - `third_party/quickjs/` — the vendored QuickJS engine
   (2024-01-13, MIT — see its `LICENSE` there).
 - `seed/familyhome-map.json` / `seed/familyhome-map.sql` —
@@ -912,6 +1229,11 @@ demo found.
   world: the converted prism mesh with brick texture and
   a turning script, a water plane, a glass box, an
   emissive sphere. Its own world, not the family home.
+- `seed/lighting-demo.json` / `.sql` — step 6's demo
+  world: a stone ground and brick wall under the moving
+  sun, a lamp post that switches itself on at dusk
+  (`timeOfDay` + `setLight`), a metal box, a glass box
+  and a garden lamp that burns as a plain map light.
 - `tools/obj2mesh.py` — step 5's converter: Wavefront
   `.obj` (what AI 3D generators export) to a mesh map
   object, recentred and optionally scaled. Python
@@ -945,13 +1267,22 @@ demo found.
 - `src/packagering.c/.h` — copied from Axon (the
   websocketclient's send queue).
 - `src/commons.c/.h`, `src/linkedlist.c/.h`, `src/log.c/.h` —
-  copied from Brains, unchanged.
+  copied from Brains. Step 5.2 added the pure
+  `COMMONS_POINTINFRONT` guard to commons, 5.3 the
+  `COMMONS_MESHCOLOURS` helper, and step 6 the pure
+  `COMMONS_NORMALFROMHEIGHT` heightfield→normal-map
+  converter.
 - `tests/test_protocol.c` — the protocol checks, copied with
   the helpers from the Aura protocol step.
 - `tests/stubs/raylib.h` — a declarations-only stub used for
   headless compile checks where raylib is not installed.
   Never link against it. `tests/stubs/raymath.h` is its
   companion for the three matrix helpers step 5 uses.
+  Step 6 extended the raylib stub with the image/texture/
+  material functions at their real 5.5 signatures and
+  added `tests/stubs/rlgl.h` for the shadow framebuffer
+  calls (with the 5.5 quirk noted in it: `rlLoadFramebuffer`
+  takes no arguments).
 
 Style follows Dirk's C conventions, as in the API, Axon and
 Brains: `FILENAME_FUNCTIONNAME` capitals, one typedef struct
@@ -961,7 +1292,7 @@ lowercase config keys without underscores.
 
 ## Verified here (build VM, no raylib, no display)
 
-- `tests/test_protocol.c`: **198/198 checks pass**, in a plain
+- `tests/test_protocol.c`: **311/311 checks pass**, in a plain
   build and in an ASan/UBSan build — wire sizes (BUSPACKAGE
   4112, HELLO 256 with userid at offset 128, MOVEINPUT 16,
   MOVESTATE 32, speaker header 8), Axon-shaped
@@ -994,30 +1325,39 @@ lowercase config keys without underscores.
   toggles on `E`, and closes on leave — plus the rest of
   the script API (position, colour round-trip, `now()`,
   `log()`).
-- All fifteen client sources compile with
+- All seventeen client sources compile with
   `gcc -std=c11 -Wall -Wextra` against the stub raylib
   header (extended in step 5 with the model/mesh/material/
-  texture/shader declarations, plus a stub raymath.h)
-  and the real libwebsockets/cJSON headers: **zero
+  texture/shader declarations, plus a stub raymath.h;
+  step 6 added the image/texture functions and the rlgl
+  stub) and the real libwebsockets/cJSON headers: **zero
   warnings** (miniaudio's implementation unit included;
   the vendored QuickJS sources build with `-w`, as
   third-party code — and under ASan but not UBSan, whose
   nonnull-argument checks upstream QuickJS trips).
   Step 5.1 added the stronger check the stub cannot
-  give: all fifteen sources also compile warning-free
+  give: all seventeen sources also compile warning-free
   against the **real** `raylib.h`/`raymath.h` headers
   (raysan5 master and the 5.5 release) — that is the
   check that would have caught the `ImageDrawLine`
   signature bug before it reached Dirk's machine, and
   the stub's declarations were re-verified against the
-  real header line by line at the same time.
+  real header line by line at the same time. Step 6
+  repeated that check for every new call it uses
+  (the rlgl framebuffer set, the image/texture loaders,
+  `SetShaderValueMatrix`) against 5.5 and master.
 - The CMake build itself was exercised here with a stub
   raylib config package (the VM has no raylib): configure
   plus the `test_protocol` target build and run, plain
   and `-DSUBWORLDS_ASAN=ON`. Step 5's suite was built and
   run with the direct gcc line (the same sources and
   flags the CMake test target uses), plain and
-  ASan/UBSan: 198/198 both ways.
+  ASan/UBSan: 198/198 both ways. Step 6's suite ran all
+  four routes — the direct gcc line, the strict
+  two-group build (our sources at `-Wall -Wextra`,
+  QuickJS at `-w`), the ASan/UBSan build and the CMake
+  route — 286/286 in each. (Step 8's counts are in its
+  own bullet below: 311/311.)
 - The API side was verified live here too: the API's own
   suite still passes **18/18** with `mapget` built in,
   and a smoke run against the real API + a real database
@@ -1054,6 +1394,58 @@ lowercase config keys without underscores.
   lamp mid-pulse, nothing paused. The converter itself
   was run on `tools/prism.obj` (18 vertices, 8 triangles
   out) and its `--size` path by hand.
+- Step 6 added to the suite (73 new checks): the map
+  parser's new fields — `"sky": "space"` read, an unknown
+  sky falling back to daynight, the sky read even without
+  an `objects` array; the `light` object (full, defaults,
+  clamping at both ends, a non-object `light` ignored, a
+  short colour keeping the defaults); and the texture-name
+  rules — a clean unknown name kept as an external
+  candidate with no texture, path-like names (`../secret`,
+  `a/b`, `a..b`), uppercase, a leading `-`/`_` and an
+  overlong name all refused with the name dropped. The
+  daylight module is pinned across the day: midnight (sun
+  below the horizon, no daylight, stars full), 06:00 (sun
+  due east on the horizon), noon (sun highest, full
+  daylight, warmest-neutral colour), 18:00 (sun due west,
+  sunset warmth in the green/blue channels), and the
+  `space` sky (fixed sun, stars full, no cycle). The
+  normal-map converter is pinned: a flat heightfield gives
+  the flat normal (128, 128, 255) at every pixel, strength
+  0 flattens any field, a height ramp rising in +x tilts
+  the normals −x, and one rising per row tilts them +y.
+  The script light API is pinned end to end: the porch
+  lamp of manual §6.3 **verbatim** — its map entry and
+  script through the real parser and engine, the light
+  declared off, on at intensity 1.6 on approach, off again
+  on leave — plus `setLight` clamping, the argument-count
+  guard, `getLight`'s round-trip and empty array, and
+  `timeOfDay()` inside `[0, 24)`. The lighting demo seed
+  was run through the real parser and engine here: 7
+  blocks, the dusk lamp switching itself on when the
+  (real, evening) clock said so, the garden lamp burning
+  at its map values, nothing paused; and the older seeds
+  re-checked unchanged — family home 14 blocks, mesh demo
+  4, New York v2 166.
+- Step 8 added to the suite (25 new checks): the physics
+  resolver pinned directly — a wall stops a running
+  player at its face; a thin wall on slow frames still
+  blocks (the substepping leaves no tunnel); a fall
+  lands on a crate top and rests; walking off the edge
+  drops to the floor; a vanished support drops him too;
+  a 0.4 m curb is stepped up, a 0.6 m ledge blocks; the
+  sliding door glides into a standing player in small
+  steps and every frame ends with him outside it, on
+  the floor, shoved in its travel direction; a jump
+  tops out inside the documented apex band (1.2–1.45 m)
+  and lands back; a ceiling bonks the jump short. The
+  whole suite ran the direct gcc line, the ASan/UBSan
+  build and the CMake route — 311/311 in each — and all
+  seventeen client sources compile warning-free against
+  the stub headers and the real raylib 5.5 and master
+  headers (step 8's one new call, `IsKeyPressed(KEY_SPACE)`,
+  needed `KEY_SPACE` added to the stub, with raylib's
+  real value 32).
 
 ## Only Dirk's machine can prove
 
@@ -1093,6 +1485,28 @@ lowercase config keys without underscores.
   the water glints and the glass is truly see-through —
   and how two transparent blocks sort against each
   other — is for the live test in the stap 5 section.
+- **Step 6's rendering, whole and entire**: the unified
+  lit shader has never run on a GPU here, the shadow map
+  has never been drawn into, the skybox never seen. The
+  daylight math, the parser's new fields, the name rules,
+  the normal-map converter and the lamp scripts are
+  pinned by the suite; whether the shadows sit right
+  (no acne, no peter-panning), the normal maps' relief
+  leans the right way, dusk looks like dusk, the stars
+  read as stars, and a photo dropped into `textures/`
+  lands on the blocks — that is the live test in the
+  stap 6 section, on Dirk's screen.
+- **Step 8's game feel**: the resolver is pinned by the
+  suite (walls, landings, the door push, the jump arc),
+  but whether gravity at 24 m/s² and a 1.33 m jump *feel*
+  right, whether the step-up reads as a step and not a
+  teleport, and whether the door's push feels like a
+  push — that is the live test in the stap 8 section,
+  on Dirk's machine, with his hands on the keys. Also
+  unproven anywhere: what a second participant's client
+  makes of you standing on the glass box — Axon's
+  broadcast now carries the height (see Stap 8), so
+  this is a live two-client check, not a known gap.
 
 ## Known limits (not defects)
 
@@ -1105,10 +1519,13 @@ lowercase config keys without underscores.
 - **Own position is a prediction.** Axon owns the real
   position; the client integrates the same intent with
   Axon's own numbers (walk 1.6, run 4.5 m/s) so the camera
-  moves without waiting for the server. Walls do not stop
-  you yet — Axon with a loaded map corrects the server
-  side; the client's own map (step 3) is for the scene
-  and the smart blocks, not for collision.
+  moves without waiting for the server. Step 8 grows the
+  prediction up with collision and gravity against the
+  client's own map (the blocks), so walls stop *you* —
+  and since the Axon physics follow-up (2026-12-26) the
+  server runs the same physics over the same blocks, so
+  the broadcast agrees — except for scripted blocks,
+  whose offsets only exist here (see Stap 8).
 - The `worldid` config key labels the Upworld doorway and
   names the map prefetch only. The world you land in is
   your API account's `worldid`, as with every Axon client,

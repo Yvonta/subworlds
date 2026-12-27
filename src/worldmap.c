@@ -56,6 +56,43 @@ static int WORLDMAP_TEXTUREFROMNAME(const char *name)
   return -1;
 }
 
+/* Step 6: is this a usable texture NAME? A texture name
+   is a plain name, never a path - the client turns it
+   into a filename itself (a built-in, or an image file
+   in the textures folder), so anything that could walk
+   out of that folder is refused here: no '/', no '\\',
+   no '.', no uppercase, no spaces, nothing but lowercase
+   letters, digits, '-' and '_', and the name may not
+   start with '-' or '_' (a leading '-' reads as a flag,
+   a leading '_' as a private file). 1 to 47 characters,
+   so it always fits the block's texturename field. */
+static BOOL WORLDMAP_TEXTNAMEVALID(const char *name)
+{
+  if(!name || !name[0])
+  {
+    return FALSE;
+  }
+  size_t length = strlen(name);
+  if(length > 47)
+  {
+    return FALSE;
+  }
+  if(name[0] == '-' || name[0] == '_')
+  {
+    return FALSE;
+  }
+  for(size_t i = 0; i < length; i++)
+  {
+    char c = name[i];
+    BOOL ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if(!ok)
+    {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
 static int WORLDMAP_MATERIALFROMNAME(const char *name)
 {
   if(strcmp(name, "matte") == 0) return WORLDMAPMATERIAL_MATTE;
@@ -427,10 +464,19 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
       if(found >= 0)
       {
         block->texture = found;
+        snprintf(block->texturename, sizeof(block->texturename), "%s", texture->valuestring);
+      }
+      else if(WORLDMAP_TEXTNAMEVALID(texture->valuestring))
+      {
+        /* step 6: not a built-in, but a clean name - an
+           external texture. The parser keeps the name;
+           app.c looks the image file up when the world
+           loads (and logs once when no file exists). */
+        snprintf(block->texturename, sizeof(block->texturename), "%s", texture->valuestring);
       }
       else
       {
-        E("worldmap: block '%s': unknown texture '%s', flat colour used",
+        E("worldmap: block '%s': invalid texture name '%s', flat colour used",
           id->valuestring, texture->valuestring);
       }
     }
@@ -446,6 +492,49 @@ static BOOL WORLDMAP_PARSEBLOCK(cJSON *entry, WORLDMAPBLOCK *block)
       {
         E("worldmap: block '%s': unknown material '%s', matte used",
           id->valuestring, material->valuestring);
+      }
+    }
+    /* Step 6: an optional point light on the block.
+       Only an object counts; inside it every field is
+       optional and forgiving on its own - a bad colour
+       keeps the warm default, a bad number keeps its
+       default, and the values are clamped to the
+       documented ranges. */
+    cJSON *light = cJSON_GetObjectItemCaseSensitive(entry, "light");
+    if(light && cJSON_IsObject(light))
+    {
+      block->haslight = TRUE;
+      block->lightr = 1.0f;
+      block->lightg = 200.0f / 255.0f;
+      block->lightb = 140.0f / 255.0f;
+      block->lightintensity = 1.0f;
+      block->lightrange = 6.0f;
+      float lightcolour[3];
+      if(WORLDMAP_VEC(cJSON_GetObjectItemCaseSensitive(light, "colour"), lightcolour, 3))
+      {
+        block->lightr = lightcolour[0] / 255.0f;
+        block->lightg = lightcolour[1] / 255.0f;
+        block->lightb = lightcolour[2] / 255.0f;
+        if(block->lightr < 0.0f) block->lightr = 0.0f;
+        if(block->lightr > 1.0f) block->lightr = 1.0f;
+        if(block->lightg < 0.0f) block->lightg = 0.0f;
+        if(block->lightg > 1.0f) block->lightg = 1.0f;
+        if(block->lightb < 0.0f) block->lightb = 0.0f;
+        if(block->lightb > 1.0f) block->lightb = 1.0f;
+      }
+      cJSON *intensity = cJSON_GetObjectItemCaseSensitive(light, "intensity");
+      if(intensity && cJSON_IsNumber(intensity) && isfinite(intensity->valuedouble))
+      {
+        block->lightintensity = (float)intensity->valuedouble;
+        if(block->lightintensity < 0.0f) block->lightintensity = 0.0f;
+        if(block->lightintensity > 4.0f) block->lightintensity = 4.0f;
+      }
+      cJSON *range = cJSON_GetObjectItemCaseSensitive(light, "range");
+      if(range && cJSON_IsNumber(range) && isfinite(range->valuedouble))
+      {
+        block->lightrange = (float)range->valuedouble;
+        if(block->lightrange < 0.5f) block->lightrange = 0.5f;
+        if(block->lightrange > 30.0f) block->lightrange = 30.0f;
       }
     }
   }
@@ -518,6 +607,21 @@ WORLDMAP *WORLDMAP_PARSE(const char *json)
   {
     cJSON_Delete(root);
     return NULL;
+  }
+
+  /* Step 6: the sky is a top-level name, read even when
+     the document carries no objects at all. */
+  cJSON *sky = cJSON_GetObjectItemCaseSensitive(root, "sky");
+  if(sky && cJSON_IsString(sky) && sky->valuestring)
+  {
+    if(strcmp(sky->valuestring, "space") == 0)
+    {
+      v->sky = WORLDMAPSKY_SPACE;
+    }
+    else if(strcmp(sky->valuestring, "daynight") != 0)
+    {
+      E("worldmap: unknown sky '%s', daynight used", sky->valuestring);
+    }
   }
 
   cJSON *objects = cJSON_GetObjectItemCaseSensitive(root, "objects");

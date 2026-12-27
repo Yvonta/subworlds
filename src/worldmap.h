@@ -33,10 +33,11 @@
  *   "rotation": [rx, ry, rz] - degrees around the block's
  *     own centre (visual only; Axon's geometry never sees
  *     it). A script can turn its block with setRotation.
- *   "texture": a NAME from the client's built-in set
- *     (brick, wood, stone, asphalt, grass, glass, metal) -
- *     the client generates those procedurally, so a map
- *     never carries image data. Unknown name: flat colour.
+ *   "texture": a NAME - one of the client's built-in set
+ *     (brick, wood, stone, asphalt, grass, glass, metal),
+ *     which the client generates procedurally, or, since
+ *     step 6, the name of an external image file (see
+ *     below). A map never carries image data itself.
  *   "material": a NAME from the client's built-in set
  *     (matte, glass, metal, emissive, water) - the shaders
  *     behind the names are compiled into the client; no
@@ -64,6 +65,32 @@
  * down. Only a document that is not JSON, or whose objects
  * is not an array, fails as a whole - the caller then falls
  * back to the built-in house.
+ *
+ * Step 6 adds light and sky:
+ *
+ *   "sky": a NAME at the top level of the document (not
+ *     per block): "daynight" (the default) is the sun
+ *     cycle of daylight.c; "space" is a fixed black sky
+ *     with stars, for other regions and planets. Unknown
+ *     name: daynight, with one log line.
+ *   "light": an optional object on a block -
+ *     {"colour": [r, g, b], "intensity": 1.0,
+ *      "range": 6} - the block is a point light in the
+ *     scene: colour 0-255 (default a warm [255, 200, 140]),
+ *     intensity 0-4 (default 1; 0 is a light that is off),
+ *     range in metres (default 6). A script can drive the
+ *     same values with setLight/getLight, so a lamp can
+ *     come on at dusk. A light that is not an object is
+ *     ignored.
+ *   "texture" grows a second meaning: a name that is not
+ *     built in may be an EXTERNAL texture - the client
+ *     looks the name up as an image file (see the manual,
+ *     section 8). A texture name is always a plain name,
+ *     never a path: only lowercase letters, digits, '-'
+ *     and '_' are allowed, and the name may not start
+ *     with '-' or '_'. A name with a '/', a '..' or any
+ *     other character is refused with one log line and
+ *     the block draws flat.
  */
 
 #include "commons.h"
@@ -103,6 +130,13 @@
 #define WORLDMAP_MESHMAXVERTICES 8192
 #define WORLDMAP_MESHMAXINDICES 24576
 
+/* The sky a map asks for (step 6), named at the top
+   level of the map document. The client owns what the
+   names mean (daylight.c and the sky shader in app.c);
+   the map only names one. */
+#define WORLDMAPSKY_DAYNIGHT 0
+#define WORLDMAPSKY_SPACE 1
+
 typedef struct {
     BOOL used;
     char id[64];
@@ -112,8 +146,17 @@ typedef struct {
     float offx, offy, offz; /* offset a script drives (the door's slide) */
     float rotx, roty, rotz; /* step 5: current rotation, degrees; map value first, a script may turn it */
     int texture;            /* step 5: WORLDMAPTEXTURE_* */
+    char texturename[48];   /* step 6: the texture name as written in the map (built-in or external file), "" when none */
     int material;           /* step 5: WORLDMAPMATERIAL_* */
     int r, g, b, a;         /* current colour; a script may change it */
+    /* step 6: the block as a point light. haslight is
+       TRUE only when the map carried a `light` object or
+       a script called setLight. Colour is 0..1 floats,
+       intensity 0..4 (0 = off), range in metres. */
+    BOOL haslight;
+    float lightr, lightg, lightb;
+    float lightintensity;
+    float lightrange;
     BOOL haslabel;
     char label[160];        /* current label; a script may change it */
     char *script;           /* malloc'd JavaScript source, or NULL */
@@ -137,6 +180,7 @@ typedef struct {
 typedef struct {
     WORLDMAPBLOCK *blocks;
     int count;
+    int sky;                /* step 6: WORLDMAPSKY_*; daynight when the map names none */
 } WORLDMAP;
 
 /* Parses a map document (the mapget data.map object as

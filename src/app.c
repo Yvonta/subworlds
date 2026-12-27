@@ -1,11 +1,16 @@
+#define _POSIX_C_SOURCE 199309L
+
 #include "app.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "raylib.h"
 #include "raymath.h"
+#include "rlgl.h"
 #include "log.h"
 
 /* The websocket receive callback carries no user pointer
@@ -150,6 +155,7 @@ static void APP_ONRECEIVE(struct lws *wsi, BUSPACKAGE *bp)
         v->px = welcome.spawnx;
         v->py = welcome.spawny;
         v->pz = welcome.spawnz;
+        PHYSICS_INIT(&v->physics, v->px, v->py, v->pz);
         v->heading = welcome.spawnheading;
         v->pitch = 0;
         snprintf(v->status, sizeof(v->status), "Welkom in wereld %lld, %s.", welcome.worldid, welcome.name);
@@ -424,7 +430,37 @@ static void APP_STOPTALK(APP *v, BOOL sendend)
    rotation around the block's centre, then the position
    plus the offset its script drives. */
 
-static const char *APP_GLSLVERT =
+/* ---- Step 6: one lighting path for every block --------
+   Step 5's three small look-shaders (metal, emissive,
+   water) become one lit shader here, in two variants
+   compiled from a single source: the plain one, and the
+   water one (the same lighting, its UV wobble kept).
+   Every material draws through it; what separates matte
+   from metal from emissive now is per-draw uniforms
+   (specular strength/power, an emissive factor), not
+   separate programs. The shader reads:
+     texture0    the block's diffuse texture (raylib
+                 binds it from the material's diffuse map)
+     texture2    the block's normal map (the material's
+                 normal map; only sampled when the block
+                 has one - useNormal says so)
+     shadowMap   the sun's shadow map, bound by hand to
+                 texture unit APP_SHADOWSLOT before the
+                 blocks draw (units 0-2 are raylib's own
+                 material slots, so 3 stays free)
+   The sun is daylight.c's: direction, colour and
+   intensity from the time of day, ambient beside it,
+   and up to APP_MAXPOINTLIGHTS block point lights,
+   nearest first (APP_COLLECTLIGHTS). Normal mapping
+   needs no tangents - the fragment shader rebuilds the
+   tangent frame from the position and UV derivatives,
+   which works for cubes, spheres and hand-built meshes
+   alike. */
+
+#define APP_SHADOWSIZE 2048
+#define APP_SHADOWSLOT 3
+
+static const char *APP_GLSLLITVERT =
   "#version 330\n"
   "in vec3 vertexPosition;\n"
   "in vec2 vertexTexCoord;\n"
@@ -432,79 +468,187 @@ static const char *APP_GLSLVERT =
   "in vec4 vertexColor;\n"
   "uniform mat4 mvp;\n"
   "uniform mat4 matModel;\n"
+  "uniform mat4 lightViewProj;\n"
   "out vec2 fragTexCoord;\n"
   "out vec4 fragColor;\n"
   "out vec3 fragNormal;\n"
   "out vec3 fragPosition;\n"
+  "out vec4 fragLightPos;\n"
   "void main()\n"
   "{\n"
   "    fragTexCoord = vertexTexCoord;\n"
   "    fragColor = vertexColor;\n"
-  "    fragPosition = vec3(matModel * vec4(vertexPosition, 1.0));\n"
+  "    vec4 world = matModel * vec4(vertexPosition, 1.0);\n"
+  "    fragPosition = vec3(world);\n"
   "    fragNormal = normalize(mat3(matModel) * vertexNormal);\n"
+  "    fragLightPos = lightViewProj * world;\n"
   "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
   "}\n";
 
-/* metal: one fixed directional light, a diffuse term and
-   a Blinn-Phong specular highlight. cameraPosition is set
-   per frame from the world camera (APP_DRAWMAP). */
-static const char *APP_GLSLMETAL =
-  "#version 330\n"
+/* The lit fragment shader, without its version line:
+   APP_GFXENSURE prefixes "#version 330" for the plain
+   variant and "#version 330" + "#define WATER 1" for
+   the water one. */
+static const char *APP_GLSLLITFRAG =
   "in vec2 fragTexCoord;\n"
   "in vec4 fragColor;\n"
   "in vec3 fragNormal;\n"
   "in vec3 fragPosition;\n"
+  "in vec4 fragLightPos;\n"
   "out vec4 finalColor;\n"
   "uniform sampler2D texture0;\n"
+  "uniform sampler2D texture2;\n"
+  "uniform sampler2D shadowMap;\n"
   "uniform vec4 colDiffuse;\n"
+  "uniform vec3 sunDirection;\n"
+  "uniform vec3 sunColour;\n"
+  "uniform vec3 ambientColour;\n"
   "uniform vec3 cameraPosition;\n"
-  "void main()\n"
-  "{\n"
-  "    vec3 normal = normalize(fragNormal);\n"
-  "    vec3 lightdir = normalize(vec3(0.45, 0.8, 0.4));\n"
-  "    vec3 viewdir = normalize(cameraPosition - fragPosition);\n"
-  "    float diffuse = 0.3 + 0.7 * max(dot(normal, lightdir), 0.0);\n"
-  "    vec3 halfway = normalize(lightdir + viewdir);\n"
-  "    float specular = pow(max(dot(normal, halfway), 0.0), 48.0) * 0.85;\n"
-  "    vec4 base = texture(texture0, fragTexCoord) * colDiffuse * fragColor;\n"
-  "    finalColor = vec4(base.rgb * diffuse + specular, base.a);\n"
-  "}\n";
-
-/* emissive: unlit and brighter than the plain look - the
-   block glows with its own colour. */
-static const char *APP_GLSLEMISSIVE =
-  "#version 330\n"
-  "in vec2 fragTexCoord;\n"
-  "in vec4 fragColor;\n"
-  "out vec4 finalColor;\n"
-  "uniform sampler2D texture0;\n"
-  "uniform vec4 colDiffuse;\n"
-  "void main()\n"
-  "{\n"
-  "    vec4 base = texture(texture0, fragTexCoord) * colDiffuse * fragColor;\n"
-  "    finalColor = vec4(base.rgb * 1.35, base.a);\n"
-  "}\n";
-
-/* water: the texture coordinates drift and wobble with
-   the `time` uniform (set per frame in APP_DRAWMAP), and
-   a soft glint walks over the surface. */
-static const char *APP_GLSLWATER =
-  "#version 330\n"
-  "in vec2 fragTexCoord;\n"
-  "in vec4 fragColor;\n"
-  "in vec3 fragPosition;\n"
-  "out vec4 finalColor;\n"
-  "uniform sampler2D texture0;\n"
-  "uniform vec4 colDiffuse;\n"
+  "uniform float shadowEnabled;\n"
+  "uniform vec2 shadowTexel;\n"
+  "uniform float useNormal;\n"
+  "uniform float emissive;\n"
+  "uniform vec2 specular;\n"
+  "uniform vec3 pointPositions[8];\n"
+  "uniform vec3 pointColours[8];\n"
+  "uniform float pointRanges[8];\n"
+  "uniform int pointCount;\n"
+  "#ifdef WATER\n"
   "uniform float time;\n"
+  "#endif\n"
+  "vec3 perturbNormal(vec3 normal, vec3 position, vec2 uv)\n"
+  "{\n"
+  "    vec3 mapn = texture(texture2, uv).rgb * 2.0 - 1.0;\n"
+  "    vec3 q0 = dFdx(position);\n"
+  "    vec3 q1 = dFdy(position);\n"
+  "    vec2 st0 = dFdx(uv);\n"
+  "    vec2 st1 = dFdy(uv);\n"
+  "    vec3 s = normalize(q0 * st1.t - q1 * st0.t);\n"
+  "    vec3 t = normalize(-q0 * st1.s + q1 * st0.s);\n"
+  "    return normalize(mapn.x * s + mapn.y * t + mapn.z * normal);\n"
+  "}\n"
+  "float shadowFactor(vec3 normal)\n"
+  "{\n"
+  "    if(shadowEnabled < 0.5) return 1.0;\n"
+  "    vec3 proj = fragLightPos.xyz / fragLightPos.w;\n"
+  "    proj = proj * 0.5 + 0.5;\n"
+  "    if(proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;\n"
+  "    float bias = max(0.0016 * (1.0 - dot(normal, sunDirection)), 0.0004);\n"
+  "    float sum = 0.0;\n"
+  "    for(int x = -1; x <= 1; x++)\n"
+  "    {\n"
+  "        for(int y = -1; y <= 1; y++)\n"
+  "        {\n"
+  "            float depth = texture(shadowMap, proj.xy + vec2(float(x), float(y)) * shadowTexel).r;\n"
+  "            sum += (proj.z - bias <= depth) ? 1.0 : 0.0;\n"
+  "        }\n"
+  "    }\n"
+  "    return sum / 9.0;\n"
+  "}\n"
   "void main()\n"
   "{\n"
   "    vec2 uv = fragTexCoord;\n"
+  "#ifdef WATER\n"
   "    uv.x += sin(uv.y * 24.0 + time * 1.4) * 0.02;\n"
   "    uv.y += cos(uv.x * 20.0 + time * 1.1) * 0.02 + time * 0.02;\n"
+  "#endif\n"
   "    vec4 base = texture(texture0, uv) * colDiffuse * fragColor;\n"
-  "    float glint = 0.07 * sin((fragPosition.x + fragPosition.z) * 6.0 + time * 2.2);\n"
-  "    finalColor = vec4(base.rgb + glint, base.a);\n"
+  "    vec3 normal = normalize(fragNormal);\n"
+  "    if(useNormal > 0.5) normal = perturbNormal(normal, fragPosition, uv);\n"
+  "    vec3 viewdir = normalize(cameraPosition - fragPosition);\n"
+  "    vec3 light = ambientColour;\n"
+  "    float diffuse = max(dot(normal, sunDirection), 0.0);\n"
+  "    if(diffuse > 0.0)\n"
+  "    {\n"
+  "        vec3 halfway = normalize(sunDirection + viewdir);\n"
+  "        float spec = pow(max(dot(normal, halfway), 0.0), specular.y) * specular.x;\n"
+  "        light += sunColour * ((diffuse + spec) * shadowFactor(normal));\n"
+  "    }\n"
+  "    for(int i = 0; i < 8; i++)\n"
+  "    {\n"
+  "        if(i >= pointCount) break;\n"
+  "        vec3 tolight = pointPositions[i] - fragPosition;\n"
+  "        float distance = length(tolight);\n"
+  "        float attenuation = clamp(1.0 - distance / pointRanges[i], 0.0, 1.0);\n"
+  "        if(attenuation <= 0.0) continue;\n"
+  "        attenuation *= attenuation;\n"
+  "        float pointdiffuse = max(dot(normal, tolight / max(distance, 0.001)), 0.0);\n"
+  "        light += pointColours[i] * (attenuation * pointdiffuse);\n"
+  "    }\n"
+  "    vec3 lit = base.rgb * light;\n"
+  "    finalColor = vec4(mix(lit, base.rgb * 1.35, emissive), base.a);\n"
+  "}\n";
+
+/* The shadow pass's own pair: the vertex shader places
+   the block in the sun's view (lightViewProj, the same
+   matrix the lit shader receives for its lookup, so the
+   two passes can never disagree), and the fragment
+   shader writes nothing - the depth attachment is the
+   whole output. */
+static const char *APP_GLSLDEPTHVERT =
+  "#version 330\n"
+  "in vec3 vertexPosition;\n"
+  "uniform mat4 matModel;\n"
+  "uniform mat4 lightViewProj;\n"
+  "void main()\n"
+  "{\n"
+  "    gl_Position = lightViewProj * matModel * vec4(vertexPosition, 1.0);\n"
+  "}\n";
+
+static const char *APP_GLSLDEPTHFRAG =
+  "#version 330\n"
+  "void main()\n"
+  "{\n"
+  "}\n";
+
+/* The sky: a big sphere around the camera, shaded from
+   its own direction - a gradient between the horizon
+   and zenith colours daylight.c picked, the sun's disc
+   and glow, and a procedural star field (a hash of the
+   direction's cell) that starAlpha fades in at night
+   and pins full-on for the space sky. */
+static const char *APP_GLSLSKYVERT =
+  "#version 330\n"
+  "in vec3 vertexPosition;\n"
+  "uniform mat4 mvp;\n"
+  "uniform mat4 matModel;\n"
+  "out vec3 fragDirection;\n"
+  "void main()\n"
+  "{\n"
+  "    fragDirection = vertexPosition;\n"
+  "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+  "}\n";
+
+static const char *APP_GLSLSKYFRAG =
+  "#version 330\n"
+  "in vec3 fragDirection;\n"
+  "out vec4 finalColor;\n"
+  "uniform vec3 topColour;\n"
+  "uniform vec3 horizonColour;\n"
+  "uniform vec3 sunDirection;\n"
+  "uniform vec3 sunColour;\n"
+  "uniform float starAlpha;\n"
+  "float skyHash(vec3 cell)\n"
+  "{\n"
+  "    return fract(sin(dot(cell, vec3(12.9898, 78.45, 45.164))) * 43758.5453);\n"
+  "}\n"
+  "void main()\n"
+  "{\n"
+  "    vec3 dir = normalize(fragDirection);\n"
+  "    float h = dir.y;\n"
+  "    vec3 colour = mix(topColour, horizonColour, pow(clamp(1.0 - max(h, 0.0), 0.0, 1.0), 2.0));\n"
+  "    if(h < 0.0) colour = mix(horizonColour, horizonColour * 0.5, clamp(-h * 3.0, 0.0, 1.0));\n"
+  "    float sunamount = max(dot(dir, sunDirection), 0.0);\n"
+  "    colour += sunColour * (pow(sunamount, 700.0) * 1.8 + pow(sunamount, 8.0) * 0.15);\n"
+  "    if(starAlpha > 0.003)\n"
+  "    {\n"
+  "        vec3 cell = floor(dir * 160.0);\n"
+  "        float star = step(0.9986, skyHash(cell));\n"
+  "        vec3 cellpos = fract(dir * 160.0) - 0.5;\n"
+  "        float point = smoothstep(0.45, 0.05, length(cellpos));\n"
+  "        colour += vec3(0.85, 0.92, 1.0) * (star * point * starAlpha * (0.4 + 0.6 * skyHash(cell + 19.0)));\n"
+  "    }\n"
+  "    finalColor = vec4(colour, 1.0);\n"
   "}\n";
 
 /* A tiny deterministic generator for the texture
@@ -518,7 +662,12 @@ static unsigned int APP_GFXRAND(unsigned int *state)
 
 static Image APP_MAKETEXTURE(int texture)
 {
-  const int size = 256;
+  /* Step 6: 1024x1024, four times step 5's 256 in each
+     direction - every pattern below is step 5's drawing
+     with its measures scaled by u, so a named texture
+     keeps its look and only gains detail. */
+  const int size = 1024;
+  const int u = size / 256;
   unsigned int seed = 4241u + (unsigned int)texture * 7919u;
   Image image;
   switch(texture)
@@ -529,13 +678,13 @@ static Image APP_MAKETEXTURE(int texture)
       image = GenImageColor(size, size, (Color){172, 164, 152, 255});
       for(int row = 0; row < 8; row++)
       {
-        int offset = (row % 2) * 32;
+        int offset = (row % 2) * 32 * u;
         for(int col = -1; col < 5; col++)
         {
           unsigned char r = (unsigned char)(146 + APP_GFXRAND(&seed) % 38);
           unsigned char g = (unsigned char)(60 + APP_GFXRAND(&seed) % 20);
           unsigned char b = (unsigned char)(46 + APP_GFXRAND(&seed) % 14);
-          ImageDrawRectangle(&image, col * 64 + offset + 3, row * 32 + 3, 58, 26,
+          ImageDrawRectangle(&image, col * 64 * u + offset + 3 * u, row * 32 * u + 3 * u, 58 * u, 26 * u,
                              (Color){r, g, b, 255});
         }
       }
@@ -544,19 +693,19 @@ static Image APP_MAKETEXTURE(int texture)
     case WORLDMAPTEXTURE_WOOD:
     {
       image = GenImageColor(size, size, (Color){150, 106, 66, 255});
-      for(int i = 0; i < 900; i++)
+      for(int i = 0; i < 900 * u; i++)
       {
-        int x = (int)(APP_GFXRAND(&seed) % 200);
+        int x = (int)(APP_GFXRAND(&seed) % (200 * (unsigned)u));
         int y = (int)(APP_GFXRAND(&seed) % (unsigned)size);
-        int length = 12 + (int)(APP_GFXRAND(&seed) % 44);
+        int length = (12 + (int)(APP_GFXRAND(&seed) % 44)) * u;
         Color grain = (APP_GFXRAND(&seed) % 2)
           ? (Color){128, 86, 50, 255} : (Color){168, 124, 82, 255};
         ImageDrawLineV(&image, (Vector2){(float)x, (float)y},
                       (Vector2){(float)(x + length), (float)y}, grain);
       }
-      for(int plank = 0; plank <= size; plank += 64)
+      for(int plank = 0; plank <= size; plank += 64 * u)
       {
-        ImageDrawRectangle(&image, 0, plank, size, 3, (Color){96, 64, 36, 255});
+        ImageDrawRectangle(&image, 0, plank, size, 3 * u, (Color){96, 64, 36, 255});
       }
       break;
     }
@@ -568,11 +717,11 @@ static Image APP_MAKETEXTURE(int texture)
         for(int col = 0; col < 4; col++)
         {
           unsigned char shade = (unsigned char)(112 + APP_GFXRAND(&seed) % 36);
-          ImageDrawRectangle(&image, col * 64 + 2, row * 64 + 2, 60, 60,
+          ImageDrawRectangle(&image, col * 64 * u + 2 * u, row * 64 * u + 2 * u, 60 * u, 60 * u,
                              (Color){shade, shade, (unsigned char)(shade - 4), 255});
         }
       }
-      for(int i = 0; i < 1500; i++)
+      for(int i = 0; i < 1500 * u * u; i++)
       {
         int x = (int)(APP_GFXRAND(&seed) % (unsigned)size);
         int y = (int)(APP_GFXRAND(&seed) % (unsigned)size);
@@ -584,19 +733,19 @@ static Image APP_MAKETEXTURE(int texture)
     case WORLDMAPTEXTURE_ASPHALT:
     {
       image = GenImageColor(size, size, (Color){54, 54, 58, 255});
-      for(int i = 0; i < 4000; i++)
+      for(int i = 0; i < 4000 * u; i++)
       {
-        int x = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 2));
-        int y = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 2));
+        int x = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 2 * u));
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 2 * u));
         unsigned char shade = (unsigned char)(84 + APP_GFXRAND(&seed) % 92);
-        ImageDrawRectangle(&image, x, y, 2, 2, (Color){shade, shade, shade, 255});
+        ImageDrawRectangle(&image, x, y, 2 * u, 2 * u, (Color){shade, shade, shade, 255});
       }
       break;
     }
     case WORLDMAPTEXTURE_GRASS:
     {
       image = GenImageColor(size, size, (Color){84, 138, 60, 255});
-      for(int i = 0; i < 3000; i++)
+      for(int i = 0; i < 3000 * u * u; i++)
       {
         int x = (int)(APP_GFXRAND(&seed) % (unsigned)size);
         int y = (int)(APP_GFXRAND(&seed) % (unsigned)size);
@@ -604,12 +753,12 @@ static Image APP_MAKETEXTURE(int texture)
           ? (Color){64, 112, 44, 255} : (Color){106, 164, 76, 255};
         ImageDrawPixel(&image, x, y, blade);
       }
-      for(int i = 0; i < 500; i++)
+      for(int i = 0; i < 500 * u; i++)
       {
         int x = (int)(APP_GFXRAND(&seed) % (unsigned)size);
-        int y = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 4));
+        int y = (int)(APP_GFXRAND(&seed) % (unsigned)(size - 4 * u));
         ImageDrawLineV(&image, (Vector2){(float)x, (float)y},
-                      (Vector2){(float)x, (float)(y + 3)}, (Color){116, 176, 84, 255});
+                      (Vector2){(float)x, (float)(y + 3 * u)}, (Color){116, 176, 84, 255});
       }
       break;
     }
@@ -618,10 +767,10 @@ static Image APP_MAKETEXTURE(int texture)
       image = GenImageColor(size, size, (Color){168, 204, 222, 255});
       for(int k = -4; k < 9; k++)
       {
-        ImageDrawLineV(&image, (Vector2){(float)(k * 48), (float)size},
-                      (Vector2){(float)(k * 48 + 128), 0.0f}, (Color){226, 242, 248, 255});
-        ImageDrawLineV(&image, (Vector2){(float)(k * 48 + 16), (float)size},
-                      (Vector2){(float)(k * 48 + 144), 0.0f}, (Color){196, 226, 238, 255});
+        ImageDrawLineV(&image, (Vector2){(float)(k * 48 * u), (float)size},
+                      (Vector2){(float)(k * 48 * u + 128 * u), 0.0f}, (Color){226, 242, 248, 255});
+        ImageDrawLineV(&image, (Vector2){(float)(k * 48 * u + 16 * u), (float)size},
+                      (Vector2){(float)(k * 48 * u + 144 * u), 0.0f}, (Color){196, 226, 238, 255});
       }
       break;
     }
@@ -634,8 +783,8 @@ static Image APP_MAKETEXTURE(int texture)
         ImageDrawLineV(&image, (Vector2){(float)x, 0.0f},
                       (Vector2){(float)x, (float)size}, (Color){shade, shade, (unsigned char)(shade + 6), 255});
       }
-      ImageDrawRectangle(&image, 0, 85, size, 3, (Color){104, 108, 114, 255});
-      ImageDrawRectangle(&image, 0, 170, size, 3, (Color){104, 108, 114, 255});
+      ImageDrawRectangle(&image, 0, 85 * u, size, 3 * u, (Color){104, 108, 114, 255});
+      ImageDrawRectangle(&image, 0, 170 * u, size, 3 * u, (Color){104, 108, 114, 255});
       break;
     }
     default:
@@ -645,9 +794,323 @@ static Image APP_MAKETEXTURE(int texture)
   return image;
 }
 
-/* Builds the built-in textures and shaders once. Needs a
-   window (GL context), so it runs lazily from the first
-   model build inside APP_RUN. */
+/* Step 6: the normal map that belongs to a diffuse
+   image, generated from the image itself - the pixel
+   luminance is the height field, and
+   COMMONS_NORMALFROMHEIGHT turns it into tangent-space
+   normals at the given strength. Dark mortar sinks,
+   bright stone stands proud; a photograph used as an
+   external texture gets a plausible relief the same
+   way. The caller owns the returned image. */
+static Image APP_MAKENORMAL(Image diffuse, float strength)
+{
+  Image normal = GenImageColor(diffuse.width, diffuse.height, (Color){128, 128, 255, 255});
+  if(!normal.data || !diffuse.data || diffuse.width <= 0 || diffuse.height <= 0)
+  {
+    return normal;
+  }
+  size_t count = (size_t)diffuse.width * (size_t)diffuse.height;
+  Color *pixels = LoadImageColors(diffuse);
+  float *heights = (float *)malloc(count * sizeof(float));
+  unsigned char *rgb = (unsigned char *)malloc(count * 3);
+  if(pixels && heights && rgb)
+  {
+    for(size_t i = 0; i < count; i++)
+    {
+      heights[i] = (0.299f * (float)pixels[i].r + 0.587f * (float)pixels[i].g
+                    + 0.114f * (float)pixels[i].b) / 255.0f;
+    }
+    COMMONS_NORMALFROMHEIGHT(heights, diffuse.width, diffuse.height, strength, rgb);
+    unsigned char *out = (unsigned char *)normal.data;
+    for(size_t i = 0; i < count; i++)
+    {
+      out[i * 4 + 0] = rgb[i * 3 + 0];
+      out[i * 4 + 1] = rgb[i * 3 + 1];
+      out[i * 4 + 2] = rgb[i * 3 + 2];
+      out[i * 4 + 3] = 255;
+    }
+  }
+  free(heights);
+  free(rgb);
+  if(pixels)
+  {
+    UnloadImageColors(pixels);
+  }
+  return normal;
+}
+
+/* How deep each built-in texture's relief is carved:
+   brick and stone are rough work, glass is nearly
+   flat, the rest sit between. */
+static const float APP_NORMALSTRENGTH[WORLDMAPTEXTURE_COUNT] = {
+  0.0f, /* none */
+  2.2f, /* brick */
+  0.9f, /* wood */
+  1.6f, /* stone */
+  1.1f, /* asphalt */
+  0.7f, /* grass */
+  0.25f, /* glass */
+  1.2f  /* metal */
+};
+
+/* ---- Step 6: external textures -----------------------
+   A texture name a map uses may also be an image file.
+   The lookup runs once per name (the answer, hit or
+   miss, is cached in the app's APPFILETEXTURE table)
+   and searches, in order:
+     1. a `textures` folder beside the config file
+     2. a `textures` folder beside the executable
+     3. a `textures` folder in the working directory
+   In each folder `<name>.png` wins over `<name>.jpg`.
+   A file found under a built-in's name OVERRIDES the
+   built-in - dropping a real brick photograph in as
+   brick.png is the intended way to dress a world up.
+   The normal map is `<name>_normal.png|.jpg` in the
+   SAME folder the diffuse was found in; without one, a
+   normal map is generated from the image itself.
+   Images larger than 2048 in a dimension are scaled
+   down to fit. The name itself was already validated
+   by the map parser (a plain name, never a path), so
+   nothing here can be pointed outside these folders. */
+
+/* The three folders the lookup searches, in order.
+   out receives up to 3 directory paths ("" entries are
+   skipped); returns how many were written. */
+static int APP_TEXTUREDIRS(APP *v, char dirs[3][640])
+{
+  int count = 0;
+  /* 1. beside the config file */
+  {
+    char dir[512] = "";
+    const char *path = v->config ? v->config->path : "";
+    const char *slash = strrchr(path, '/');
+    if(slash && slash != path)
+    {
+      size_t length = (size_t)(slash - path);
+      if(length >= sizeof(dir))
+      {
+        length = sizeof(dir) - 1;
+      }
+      memcpy(dir, path, length);
+      dir[length] = '\0';
+    }
+    else if(slash == path)
+    {
+      snprintf(dir, sizeof(dir), "/");
+    }
+    else
+    {
+      snprintf(dir, sizeof(dir), ".");
+    }
+    snprintf(dirs[count], 640, "%s", dir);
+    count++;
+  }
+  /* 2. beside the executable */
+  {
+    const char *appdir = GetApplicationDirectory();
+    if(appdir && appdir[0])
+    {
+      snprintf(dirs[count], 640, "%s", appdir);
+      count++;
+    }
+  }
+  /* 3. the working directory */
+  snprintf(dirs[count], 640, ".");
+  count++;
+  return count;
+}
+
+/* Loads <dir>/textures/<name><ext> as an image, trying
+   .png then .jpg. TRUE (and *image filled) on the first
+   file that exists AND loads; *path (when given)
+   receives the file's path for the log line. */
+static BOOL APP_LOADTEXTUREFILE(const char *dir, const char *name, Image *image, char *path, int pathsize)
+{
+  static const char *const extensions[2] = {".png", ".jpg"};
+  for(int i = 0; i < 2; i++)
+  {
+    char candidate[768];
+    snprintf(candidate, sizeof(candidate), "%s/textures/%s%s", dir, name, extensions[i]);
+    if(!FileExists(candidate))
+    {
+      continue;
+    }
+    Image loaded = LoadImage(candidate);
+    if(!loaded.data)
+    {
+      E("step 6: texturebestand %s bestaat maar is niet te laden", candidate);
+      continue;
+    }
+    *image = loaded;
+    if(path)
+    {
+      snprintf(path, (size_t)pathsize, "%s", candidate);
+    }
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* Runs the external lookup for one cache entry. A found
+   file is scaled to fit 2048, uploaded with mipmaps and
+   trilinear filtering, and given its normal map - the
+   sibling <name>_normal file when there is one, a
+   generated one otherwise. A miss leaves hasdiffuse
+   FALSE; the caller falls back to the built-in of the
+   same name, or to flat colour. */
+static void APP_RESOLVEFILETEXTURE(APP *v, APPFILETEXTURE *entry)
+{
+  entry->resolved = TRUE;
+  char dirs[3][640];
+  int dircount = APP_TEXTUREDIRS(v, dirs);
+  for(int d = 0; d < dircount; d++)
+  {
+    Image image = {0};
+    char path[768] = "";
+    if(!APP_LOADTEXTUREFILE(dirs[d], entry->name, &image, path, (int)sizeof(path)))
+    {
+      continue;
+    }
+    if(image.width > 2048 || image.height > 2048)
+    {
+      float scale = 2048.0f / (float)(image.width > image.height ? image.width : image.height);
+      int newwidth = (int)((float)image.width * scale);
+      int newheight = (int)((float)image.height * scale);
+      if(newwidth < 1) newwidth = 1;
+      if(newheight < 1) newheight = 1;
+      ImageResize(&image, newwidth, newheight);
+    }
+    /* the normal map: the sibling file first, generated
+       from the image when there is none */
+    Image normalimage = {0};
+    char normalname[64];
+    snprintf(normalname, sizeof(normalname), "%s_normal", entry->name);
+    BOOL normalfromfile = APP_LOADTEXTUREFILE(dirs[d], normalname, &normalimage, NULL, 0);
+    if(!normalfromfile)
+    {
+      normalimage = APP_MAKENORMAL(image, 1.2f);
+    }
+    entry->diffuse = LoadTextureFromImage(image);
+    GenTextureMipmaps(&entry->diffuse);
+    SetTextureFilter(entry->diffuse, TEXTURE_FILTER_TRILINEAR);
+    entry->hasdiffuse = entry->diffuse.id > 0;
+    if(normalimage.data)
+    {
+      entry->normal = LoadTextureFromImage(normalimage);
+      GenTextureMipmaps(&entry->normal);
+      SetTextureFilter(entry->normal, TEXTURE_FILTER_TRILINEAR);
+      entry->hasnormal = entry->normal.id > 0;
+      UnloadImage(normalimage);
+    }
+    UnloadImage(image);
+    if(entry->hasdiffuse)
+    {
+      E("step 6: texture '%s' komt uit bestand %s%s", entry->name, path,
+        normalfromfile ? " (met eigen normal map)" : " (normal map gegenereerd)");
+      return;
+    }
+  }
+}
+
+/* The cache entry for a texture name, created (and its
+   lookup run) on first use. knownbuiltin says the name
+   is one of the client's built-ins: a file miss then
+   needs no log line (the built-in quietly serves),
+   while a miss for a name nothing knows is worth one. */
+static APPFILETEXTURE *APP_FINDFILETEXTURE(APP *v, const char *name, BOOL knownbuiltin)
+{
+  for(int i = 0; i < v->gfxfiletexturecount; i++)
+  {
+    if(strcmp(v->gfxfiletextures[i].name, name) == 0)
+    {
+      return &v->gfxfiletextures[i];
+    }
+  }
+  if(v->gfxfiletexturecount >= APP_MAXFILETEXTURES)
+  {
+    return NULL;
+  }
+  APPFILETEXTURE *entry = &v->gfxfiletextures[v->gfxfiletexturecount++];
+  memset(entry, 0, sizeof(APPFILETEXTURE));
+  snprintf(entry->name, sizeof(entry->name), "%s", name);
+  APP_RESOLVEFILETEXTURE(v, entry);
+  if(!entry->hasdiffuse && !knownbuiltin)
+  {
+    E("step 6: texture '%s' niet gevonden (geen ingebouwde en geen bestand in een textures-map) - vlakke kleur", name);
+  }
+  return entry;
+}
+
+/* What a block's texture name resolves to, in order: an
+   image file (which also overrides a built-in of the
+   same name), then the built-in, then nothing - the
+   block draws with its flat colour. *hasnormal says
+   whether *normal carries a real normal map. */
+static void APP_RESOLVETEXTURE(APP *v, WORLDMAPBLOCK *block,
+                               Texture2D *diffuse, Texture2D *normal, BOOL *hasnormal)
+{
+  *diffuse = (Texture2D){0};
+  *normal = (Texture2D){0};
+  *hasnormal = FALSE;
+  if(!block->texturename[0])
+  {
+    return;
+  }
+  APPFILETEXTURE *file = APP_FINDFILETEXTURE(v, block->texturename,
+                                             block->texture != WORLDMAPTEXTURE_NONE);
+  if(file && file->hasdiffuse)
+  {
+    *diffuse = file->diffuse;
+    if(file->hasnormal)
+    {
+      *normal = file->normal;
+      *hasnormal = TRUE;
+    }
+    return;
+  }
+  if(block->texture != WORLDMAPTEXTURE_NONE)
+  {
+    *diffuse = v->gfxtextures[block->texture];
+    *normal = v->gfxnormals[block->texture];
+    *hasnormal = TRUE;
+  }
+}
+
+/* Compiles one variant of the lit shader and reads out
+   every uniform location the frame loop feeds. */
+static void APP_LOADLITSHADER(APPLITSHADER *out, const char *fragmentsource)
+{
+  memset(out, 0, sizeof(APPLITSHADER));
+  out->shader = LoadShaderFromMemory(APP_GLSLLITVERT, fragmentsource);
+  out->sundirection = GetShaderLocation(out->shader, "sunDirection");
+  out->suncolour = GetShaderLocation(out->shader, "sunColour");
+  out->ambientcolour = GetShaderLocation(out->shader, "ambientColour");
+  out->cameraposition = GetShaderLocation(out->shader, "cameraPosition");
+  out->lightviewproj = GetShaderLocation(out->shader, "lightViewProj");
+  out->shadowmap = GetShaderLocation(out->shader, "shadowMap");
+  out->shadowtexel = GetShaderLocation(out->shader, "shadowTexel");
+  out->shadowenabled = GetShaderLocation(out->shader, "shadowEnabled");
+  out->emissive = GetShaderLocation(out->shader, "emissive");
+  out->specular = GetShaderLocation(out->shader, "specular");
+  out->usenormal = GetShaderLocation(out->shader, "useNormal");
+  out->pointcount = GetShaderLocation(out->shader, "pointCount");
+  out->time = GetShaderLocation(out->shader, "time");
+  for(int i = 0; i < APP_MAXPOINTLIGHTS; i++)
+  {
+    char name[64];
+    snprintf(name, sizeof(name), "pointPositions[%d]", i);
+    out->pointpos[i] = GetShaderLocation(out->shader, name);
+    snprintf(name, sizeof(name), "pointColours[%d]", i);
+    out->pointcol[i] = GetShaderLocation(out->shader, name);
+    snprintf(name, sizeof(name), "pointRanges[%d]", i);
+    out->pointrange[i] = GetShaderLocation(out->shader, name);
+  }
+}
+
+/* Builds the built-in textures (with their normal maps)
+   and step 6's shaders, sky, ground and shadow map once.
+   Needs a window (GL context), so it runs lazily from
+   the first model build inside APP_RUN. */
 static void APP_GFXENSURE(APP *v)
 {
   if(v->gfxready)
@@ -658,15 +1121,67 @@ static void APP_GFXENSURE(APP *v)
   {
     Image image = APP_MAKETEXTURE(i);
     v->gfxtextures[i] = LoadTextureFromImage(image);
+    GenTextureMipmaps(&v->gfxtextures[i]);
+    SetTextureFilter(v->gfxtextures[i], TEXTURE_FILTER_TRILINEAR);
+    Image normalimage = APP_MAKENORMAL(image, APP_NORMALSTRENGTH[i]);
+    v->gfxnormals[i] = LoadTextureFromImage(normalimage);
+    GenTextureMipmaps(&v->gfxnormals[i]);
+    SetTextureFilter(v->gfxnormals[i], TEXTURE_FILTER_TRILINEAR);
+    UnloadImage(normalimage);
     UnloadImage(image);
   }
-  v->gfxmetal = LoadShaderFromMemory(APP_GLSLVERT, APP_GLSLMETAL);
-  v->gfxemissive = LoadShaderFromMemory(APP_GLSLVERT, APP_GLSLEMISSIVE);
-  v->gfxwater = LoadShaderFromMemory(APP_GLSLVERT, APP_GLSLWATER);
-  v->gfxwatertime = GetShaderLocation(v->gfxwater, "time");
-  v->gfxmetalcamera = GetShaderLocation(v->gfxmetal, "cameraPosition");
+
+  /* the two lit variants from the one fragment source */
+  static char litfragmentsource[8192];
+  static char waterfragmentsource[8192];
+  snprintf(litfragmentsource, sizeof(litfragmentsource), "#version 330\n%s", APP_GLSLLITFRAG);
+  snprintf(waterfragmentsource, sizeof(waterfragmentsource), "#version 330\n#define WATER 1\n%s", APP_GLSLLITFRAG);
+  APP_LOADLITSHADER(&v->gfxlit, litfragmentsource);
+  APP_LOADLITSHADER(&v->gfxwater, waterfragmentsource);
+
+  v->gfxdepth = LoadShaderFromMemory(APP_GLSLDEPTHVERT, APP_GLSLDEPTHFRAG);
+  v->gfxdepthlightvp = GetShaderLocation(v->gfxdepth, "lightViewProj");
+  v->gfxdepthmaterial = LoadMaterialDefault();
+  v->gfxdepthmaterial.shader = v->gfxdepth;
+
+  v->gfxsky = LoadShaderFromMemory(APP_GLSLSKYVERT, APP_GLSLSKYFRAG);
+  v->gfxskytop = GetShaderLocation(v->gfxsky, "topColour");
+  v->gfxskyhorizon = GetShaderLocation(v->gfxsky, "horizonColour");
+  v->gfxskysun = GetShaderLocation(v->gfxsky, "sunDirection");
+  v->gfxskysuncolour = GetShaderLocation(v->gfxsky, "sunColour");
+  v->gfxskystar = GetShaderLocation(v->gfxsky, "starAlpha");
+  v->gfxskymodel = LoadModelFromMesh(GenMeshSphere(420.0f, 32, 16));
+  v->gfxskymodel.materials[0].shader = v->gfxsky;
+
+  v->gfxgroundmodel = LoadModelFromMesh(GenMeshPlane(80.0f, 80.0f, 1, 1));
+  v->gfxgroundmodel.materials[0].shader = v->gfxlit.shader;
+  v->gfxgroundready = TRUE;
+
+  /* the sun's shadow map: a depth-only framebuffer,
+     raylib's own shadowmap-example shape - the depth
+     texture hangs on it as the depth attachment, and
+     the lit shaders sample it from texture unit
+     APP_SHADOWSLOT. When the framebuffer does not
+     complete, the world simply keeps no shadows. */
+  v->gfxshadowfbo = rlLoadFramebuffer();
+  if(v->gfxshadowfbo > 0)
+  {
+    rlEnableFramebuffer(v->gfxshadowfbo);
+    v->gfxshadowdepth = rlLoadTextureDepth(APP_SHADOWSIZE, APP_SHADOWSIZE, false);
+    rlFramebufferAttach(v->gfxshadowfbo, v->gfxshadowdepth, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+    if(rlFramebufferComplete(v->gfxshadowfbo))
+    {
+      v->gfxshadowready = TRUE;
+    }
+    rlDisableFramebuffer();
+  }
+  if(!v->gfxshadowready)
+  {
+    E("step 6: schaduwkaart niet beschikbaar - de wereld draait zonder schaduwen");
+  }
+
   v->gfxready = TRUE;
-  E("step 5: ingebouwde textures en shaders klaar");
+  E("step 6: licht, schaduwen, lucht en 1024-textures met normal maps klaar");
 }
 
 static void APP_GFXFREE(APP *v)
@@ -679,10 +1194,43 @@ static void APP_GFXFREE(APP *v)
   {
     UnloadTexture(v->gfxtextures[i]);
     v->gfxtextures[i] = (Texture2D){0};
+    UnloadTexture(v->gfxnormals[i]);
+    v->gfxnormals[i] = (Texture2D){0};
   }
-  UnloadShader(v->gfxmetal);
-  UnloadShader(v->gfxemissive);
-  UnloadShader(v->gfxwater);
+  for(int i = 0; i < v->gfxfiletexturecount; i++)
+  {
+    if(v->gfxfiletextures[i].hasdiffuse)
+    {
+      UnloadTexture(v->gfxfiletextures[i].diffuse);
+    }
+    if(v->gfxfiletextures[i].hasnormal)
+    {
+      UnloadTexture(v->gfxfiletextures[i].normal);
+    }
+  }
+  v->gfxfiletexturecount = 0;
+  UnloadShader(v->gfxlit.shader);
+  UnloadShader(v->gfxwater.shader);
+  UnloadShader(v->gfxsky);
+  /* UnloadMaterial also unloads the depth shader it
+     carries (it is not the default shader), so gfxdepth
+     is deliberately NOT unloaded separately here - that
+     would free its locations twice. */
+  UnloadMaterial(v->gfxdepthmaterial);
+  UnloadModel(v->gfxskymodel);
+  UnloadModel(v->gfxgroundmodel);
+  v->gfxgroundready = FALSE;
+  if(v->gfxshadowfbo > 0)
+  {
+    rlUnloadFramebuffer(v->gfxshadowfbo);
+    v->gfxshadowfbo = 0;
+  }
+  if(v->gfxshadowdepth > 0)
+  {
+    rlUnloadTexture(v->gfxshadowdepth);
+    v->gfxshadowdepth = 0;
+  }
+  v->gfxshadowready = FALSE;
   v->gfxready = FALSE;
 }
 
@@ -702,6 +1250,8 @@ static void APP_FREEMODELS(APP *v)
   }
   free(v->blockmodelused);
   v->blockmodelused = NULL;
+  free(v->blockhasnormal);
+  v->blockhasnormal = NULL;
   v->blockmodelcount = 0;
 }
 
@@ -720,7 +1270,8 @@ static void APP_BUILDMODELS(APP *v)
   APP_GFXENSURE(v);
   v->blockmodels = (Model *)calloc((size_t)v->map->count, sizeof(Model));
   v->blockmodelused = (BOOL *)calloc((size_t)v->map->count, sizeof(BOOL));
-  if(!v->blockmodels || !v->blockmodelused)
+  v->blockhasnormal = (BOOL *)calloc((size_t)v->map->count, sizeof(BOOL));
+  if(!v->blockmodels || !v->blockmodelused || !v->blockhasnormal)
   {
     APP_FREEMODELS(v);
     return;
@@ -787,21 +1338,36 @@ static void APP_BUILDMODELS(APP *v)
       continue;
     }
     Model model = LoadModelFromMesh(mesh);
-    if(block->texture != WORLDMAPTEXTURE_NONE)
+    /* Step 6: the block's texture name resolves through
+       APP_RESOLVETEXTURE - an image file first (a file
+       overrides the built-in of the same name), then the
+       built-in - and carries its normal map into the
+       material's normal slot, where raylib binds it to
+       texture unit 2 for the lit shader. Every material
+       draws through the one lit shader now; water keeps
+       its own variant for the UV wobble. What separated
+       the materials in step 5 (metal's glint, emissive's
+       glow) is per-draw uniforms in APP_DRAWMAP. */
+    Texture2D diffuse = {0};
+    Texture2D normalmap = {0};
+    BOOL hasnormal = FALSE;
+    APP_RESOLVETEXTURE(v, block, &diffuse, &normalmap, &hasnormal);
+    if(diffuse.id > 0)
     {
-      SetMaterialTexture(&model.materials[0], MATERIAL_MAP_DIFFUSE, v->gfxtextures[block->texture]);
+      SetMaterialTexture(&model.materials[0], MATERIAL_MAP_DIFFUSE, diffuse);
     }
-    if(block->material == WORLDMAPMATERIAL_METAL)
+    if(hasnormal)
     {
-      model.materials[0].shader = v->gfxmetal;
+      SetMaterialTexture(&model.materials[0], MATERIAL_MAP_NORMAL, normalmap);
     }
-    else if(block->material == WORLDMAPMATERIAL_EMISSIVE)
+    v->blockhasnormal[i] = hasnormal;
+    if(block->material == WORLDMAPMATERIAL_WATER)
     {
-      model.materials[0].shader = v->gfxemissive;
+      model.materials[0].shader = v->gfxwater.shader;
     }
-    else if(block->material == WORLDMAPMATERIAL_WATER)
+    else
     {
-      model.materials[0].shader = v->gfxwater;
+      model.materials[0].shader = v->gfxlit.shader;
     }
     v->blockmodels[i] = model;
     v->blockmodelused[i] = TRUE;
@@ -926,6 +1492,7 @@ static void APP_ENTERWORLD(APP *v)
   }
 
   v->welcomed = FALSE;
+  v->jumplatched = FALSE;
   v->participant = 0;
   v->name[0] = '\0';
   v->servicelastms = 0;
@@ -1036,6 +1603,9 @@ void APP_DESTROY(APP *v)
   }
   APP_FREEMODELS(v);
   APP_GFXFREE(v);
+  free(v->colliders);
+  v->colliders = NULL;
+  v->collidercapacity = 0;
   if(v->map)
   {
     WORLDMAP_DESTROY(v->map);
@@ -1335,6 +1905,141 @@ static void APP_DRAWUPWORLD(APP *v)
 
 /* ---- the world scene ------------------------------------ */
 
+/* ---- step 8: collision boxes and the local body ------ */
+
+/* The built-in house as collision boxes: the same cubes
+   APP_DRAWHOME draws (centre + full extents), so the
+   fallback world has the same walls to bump into as a
+   world that came from a map. The tree crowns are
+   spheres there; here they are their bounding boxes,
+   like every sphere. */
+static const struct { float cx, cy, cz, sx, sy, sz; } APP_HOUSEBOXES[] = {
+  {  0.0f, -0.05f,  -8.0f, 11.0f, 0.10f,  9.0f },   /* floor slab */
+  {  0.0f,  1.50f, -12.5f, 11.0f, 3.00f,  0.3f },   /* back wall */
+  { -5.5f,  1.50f,  -8.0f,  0.3f, 3.00f,  9.0f },   /* left wall */
+  {  5.5f,  1.50f,  -8.0f,  0.3f, 3.00f,  9.0f },   /* right wall */
+  { -3.05f, 1.50f,  -3.5f,  4.9f, 3.00f,  0.3f },   /* front wall, left of the door */
+  {  3.05f, 1.50f,  -3.5f,  4.9f, 3.00f,  0.3f },   /* front wall, right of the door */
+  {  0.0f,  2.60f,  -3.5f,  1.2f, 0.80f,  0.3f },   /* lintel over the door gap */
+  {  0.0f,  3.25f,  -8.0f, 12.0f, 0.25f, 10.0f },   /* roof slab */
+  { -9.0f,  1.00f,  -2.0f,  0.4f, 2.00f,  0.4f },   /* tree trunk */
+  { -9.0f,  3.00f,  -2.0f,  2.8f, 2.80f,  2.8f },   /* tree crown (sphere 1.4) */
+  { 10.0f,  1.00f, -14.0f,  0.4f, 2.00f,  0.4f },   /* tree trunk */
+  { 10.0f,  3.20f, -14.0f,  3.2f, 3.20f,  3.2f }    /* tree crown (sphere 1.6) */
+};
+#define APP_HOUSEBOXCOUNT ((int)(sizeof(APP_HOUSEBOXES) / sizeof(APP_HOUSEBOXES[0])))
+
+/* Rebuilds the frame's collision boxes into the app's
+   scratch buffer: every used block of the map at its
+   position plus its script offset - a box block exactly,
+   a sphere by its bounding box, a mesh by the bounding
+   box of its own vertices (the parser's size only holds
+   the extents; the vertices say where the box actually
+   sits) - or the built-in house when there is no map.
+   Returns the count; 0 also on a failed grow, in which
+   case the player is a ghost for a frame rather than
+   the client going down. */
+static int APP_BUILDCOLLIDERS(APP *v)
+{
+  int need = v->map ? v->map->count : APP_HOUSEBOXCOUNT;
+  if(need > v->collidercapacity)
+  {
+    PHYSICSBOX *grown = realloc(v->colliders, (size_t)need * sizeof(PHYSICSBOX));
+    if(!grown)
+    {
+      E("physics: geen geheugen voor %d botsingsblokken - speler is even een spook", need);
+      return 0;
+    }
+    v->colliders = grown;
+    v->collidercapacity = need;
+  }
+  int count = 0;
+  if(v->map)
+  {
+    for(int i = 0; i < v->map->count; i++)
+    {
+      WORLDMAPBLOCK *block = &v->map->blocks[i];
+      if(!block->used)
+      {
+        continue;
+      }
+      float cx = block->px + block->offx;
+      float cy = block->py + block->offy;
+      float cz = block->pz + block->offz;
+      PHYSICSBOX *box = &v->colliders[count++];
+      if(block->type == WORLDMAPTYPE_SPHERE)
+      {
+        box->minx = cx - block->sx; box->maxx = cx + block->sx;
+        box->miny = cy - block->sx; box->maxy = cy + block->sx;
+        box->minz = cz - block->sx; box->maxz = cz + block->sx;
+      }
+      else if(block->type == WORLDMAPTYPE_MESH && block->vertices && block->vertexcount > 0)
+      {
+        float minx = block->vertices[0], maxx = block->vertices[0];
+        float miny = block->vertices[1], maxy = block->vertices[1];
+        float minz = block->vertices[2], maxz = block->vertices[2];
+        for(int j = 1; j < block->vertexcount; j++)
+        {
+          const float *p = block->vertices + (size_t)j * 3;
+          if(p[0] < minx) minx = p[0];
+          if(p[0] > maxx) maxx = p[0];
+          if(p[1] < miny) miny = p[1];
+          if(p[1] > maxy) maxy = p[1];
+          if(p[2] < minz) minz = p[2];
+          if(p[2] > maxz) maxz = p[2];
+        }
+        box->minx = cx + minx; box->maxx = cx + maxx;
+        box->miny = cy + miny; box->maxy = cy + maxy;
+        box->minz = cz + minz; box->maxz = cz + maxz;
+      }
+      else
+      {
+        box->minx = cx - block->sx * 0.5f; box->maxx = cx + block->sx * 0.5f;
+        box->miny = cy - block->sy * 0.5f; box->maxy = cy + block->sy * 0.5f;
+        box->minz = cz - block->sz * 0.5f; box->maxz = cz + block->sz * 0.5f;
+      }
+    }
+  }
+  else
+  {
+    for(int i = 0; i < APP_HOUSEBOXCOUNT; i++)
+    {
+      PHYSICSBOX *box = &v->colliders[count++];
+      box->minx = APP_HOUSEBOXES[i].cx - APP_HOUSEBOXES[i].sx * 0.5f;
+      box->maxx = APP_HOUSEBOXES[i].cx + APP_HOUSEBOXES[i].sx * 0.5f;
+      box->miny = APP_HOUSEBOXES[i].cy - APP_HOUSEBOXES[i].sy * 0.5f;
+      box->maxy = APP_HOUSEBOXES[i].cy + APP_HOUSEBOXES[i].sy * 0.5f;
+      box->minz = APP_HOUSEBOXES[i].cz - APP_HOUSEBOXES[i].sz * 0.5f;
+      box->maxz = APP_HOUSEBOXES[i].cz + APP_HOUSEBOXES[i].sz * 0.5f;
+    }
+  }
+  return count;
+}
+
+/* Steps the local body once and mirrors the outcome
+   into px/py/pz, where the camera, the scripts and the
+   labels read it. The frame time is clamped: physics
+   substeps internally, but a half-second hitch should
+   still not teleport the player - the intent Axon sees
+   is time-shaped the same way. The world floor is
+   y = 0, the ground plane the client draws everywhere. */
+static void APP_APPLYPHYSICS(APP *v, float wishx, float wishz, BOOL jump, float dt)
+{
+  if(dt > 0.05f)
+  {
+    dt = 0.05f;
+  }
+  if(dt <= 0.0f)
+  {
+    return;
+  }
+  int count = APP_BUILDCOLLIDERS(v);
+  PHYSICS_STEP(&v->physics, v->colliders, count, 0.0f, wishx, wishz, jump, dt);
+  v->px = v->physics.px;
+  v->py = v->physics.py;
+  v->pz = v->physics.pz;
+}
+
 static void APP_UPDATEWORLDINPUT(APP *v, float dt)
 {
   Vector2 delta = GetMouseDelta();
@@ -1377,9 +2082,18 @@ static void APP_UPDATEWORLDINPUT(APP *v, float dt)
   v->inputstate = !moving ? BUSPACKAGESTATE_IDLE
                   : IsKeyDown(KEY_LEFT_SHIFT) ? BUSPACKAGESTATE_RUN : BUSPACKAGESTATE_WALK;
 
-  /* local prediction with Axon's own integration shape
-     (reality.c): the intent is normalised, the heading turns
-     it into a direction, walk 1.6 m/s and run 4.5 m/s */
+  /* local prediction with Axon's own numbers (reality.c):
+     the intent is normalised, the heading turns it into a
+     direction, walk 1.6 m/s and run 4.5 m/s. Step 8: the
+     prediction no longer integrates x/z directly - it
+     hands physics.c the wished displacement for this
+     frame and the body decides how much of it the blocks
+     allow, with gravity and jumping on top. Space jumps,
+     from the ground only; the key is read here, in the
+     scene that also reads WASD, so typing a space in the
+     chat never jumps (the chat has its own update). */
+  float wishx = 0.0f;
+  float wishz = 0.0f;
   if(v->welcomed && v->canmove && moving)
   {
     float inputx = (float)v->inputx;
@@ -1398,8 +2112,20 @@ static void APP_UPDATEWORLDINPUT(APP *v, float dt)
     float rightz = sinf(v->heading);
     float dirx = rightx * inputx + forwardx * inputz;
     float dirz = rightz * inputx + forwardz * inputz;
-    v->px += dirx * magnitude * maxspeed * dt;
-    v->pz += dirz * magnitude * maxspeed * dt;
+    wishx = dirx * magnitude * maxspeed * dt;
+    wishz = dirz * magnitude * maxspeed * dt;
+  }
+  if(v->welcomed)
+  {
+    BOOL jumppressed = IsKeyPressed(KEY_SPACE);
+    APP_APPLYPHYSICS(v, wishx, wishz, jumppressed, dt);
+    if(jumppressed)
+    {
+      /* Axon jumps too: the press rides the next intent
+         out as its jump flag, so the server's body and
+         the local one leave the ground together. */
+      v->jumplatched = TRUE;
+    }
   }
 
   /* movement intent goes out on Axon's tick, not per frame */
@@ -1411,7 +2137,8 @@ static void APP_UPDATEWORLDINPUT(APP *v, float dt)
     {
       v->sendtimer = 0;
       WEBSOCKETCLIENT_SENDMOVEMENT(v->client, (float)v->inputx, (float)v->inputz,
-                                   v->heading, v->inputstate);
+                                   v->heading, v->inputstate, v->jumplatched);
+      v->jumplatched = FALSE;
     }
   }
 }
@@ -1486,6 +2213,281 @@ static void APP_DRAWHOME(void)
   DrawSphere((Vector3){10.0f, 3.2f, -14.0f}, 1.6f, DARKGREEN);
 }
 
+/* Step 6: a block's world transform - rotation around
+   its own centre, then the position plus the offset its
+   script drives. One helper, because the shadow pass
+   and the lit pass must place every block at exactly
+   the same spot or the shadows would slide off their
+   blocks. */
+static Matrix APP_BLOCKTRANSFORM(WORLDMAPBLOCK *block, Vector3 *position)
+{
+  *position = (Vector3){block->px + block->offx, block->py + block->offy, block->pz + block->offz};
+  return MatrixMultiply(
+    MatrixTranslate(position->x, position->y, position->z),
+    MatrixRotateXYZ((Vector3){block->rotx * DEG2RAD, block->roty * DEG2RAD, block->rotz * DEG2RAD}));
+}
+
+/* Step 6: picks the APP_MAXPOINTLIGHTS block lights
+   that will burn this frame - the nearest lit blocks
+   (map `light` field or a script's setLight, intensity
+   above 0) to the camera. The winners land in the app's
+   scratch arrays with their colour premultiplied by
+   intensity, ready for the shader uniforms. */
+static void APP_COLLECTLIGHTS(APP *v)
+{
+  v->lightcount = 0;
+  if(!v->map)
+  {
+    return;
+  }
+  float camx = v->px;
+  float camy = v->py + 1.62f;
+  float camz = v->pz;
+  float bestdist[APP_MAXPOINTLIGHTS];
+  for(int i = 0; i < v->map->count; i++)
+  {
+    WORLDMAPBLOCK *block = &v->map->blocks[i];
+    if(!block->used || !block->haslight || block->lightintensity <= 0.0f)
+    {
+      continue;
+    }
+    float lx = block->px + block->offx;
+    float ly = block->py + block->offy;
+    float lz = block->pz + block->offz;
+    float dx = lx - camx;
+    float dy = ly - camy;
+    float dz = lz - camz;
+    float dist2 = dx * dx + dy * dy + dz * dz;
+    int count = v->lightcount;
+    int place = count;
+    for(int j = 0; j < count; j++)
+    {
+      if(dist2 < bestdist[j])
+      {
+        place = j;
+        break;
+      }
+    }
+    if(place >= APP_MAXPOINTLIGHTS)
+    {
+      continue; /* not among the nearest, and the array is full */
+    }
+    int last = count < APP_MAXPOINTLIGHTS ? count : APP_MAXPOINTLIGHTS - 1;
+    for(int j = last; j > place; j--)
+    {
+      bestdist[j] = bestdist[j - 1];
+      v->lightpos[j][0] = v->lightpos[j - 1][0];
+      v->lightpos[j][1] = v->lightpos[j - 1][1];
+      v->lightpos[j][2] = v->lightpos[j - 1][2];
+      v->lightcol[j][0] = v->lightcol[j - 1][0];
+      v->lightcol[j][1] = v->lightcol[j - 1][1];
+      v->lightcol[j][2] = v->lightcol[j - 1][2];
+      v->lightrange[j] = v->lightrange[j - 1];
+    }
+    bestdist[place] = dist2;
+    v->lightpos[place][0] = lx;
+    v->lightpos[place][1] = ly;
+    v->lightpos[place][2] = lz;
+    v->lightcol[place][0] = block->lightr * block->lightintensity;
+    v->lightcol[place][1] = block->lightg * block->lightintensity;
+    v->lightcol[place][2] = block->lightb * block->lightintensity;
+    v->lightrange[place] = block->lightrange;
+    if(count < APP_MAXPOINTLIGHTS)
+    {
+      v->lightcount = count + 1;
+    }
+  }
+}
+
+/* Step 6: feeds one lit shader variant everything that
+   is the same for every block this frame - the sun and
+   ambient from this frame's daylight, the camera, the
+   shadow map's matrix and slot, and the point lights
+   APP_COLLECTLIGHTS picked. */
+static void APP_SETFRAMEUNIFORMS(APP *v, APPLITSHADER *s, float time)
+{
+  if(s->shader.id == 0)
+  {
+    return;
+  }
+  float sundir[3] = {v->daylight.sunx, v->daylight.suny, v->daylight.sunz};
+  float suncol[3] = {v->daylight.sunr * v->daylight.sunintensity * 1.15f,
+                     v->daylight.sung * v->daylight.sunintensity * 1.15f,
+                     v->daylight.sunb * v->daylight.sunintensity * 1.15f};
+  float ambient[3] = {v->daylight.ambientr, v->daylight.ambientg, v->daylight.ambientb};
+  float camera[3] = {v->px, v->py + 1.62f, v->pz};
+  if(s->sundirection >= 0)
+  {
+    SetShaderValue(s->shader, s->sundirection, sundir, SHADER_UNIFORM_VEC3);
+  }
+  if(s->suncolour >= 0)
+  {
+    SetShaderValue(s->shader, s->suncolour, suncol, SHADER_UNIFORM_VEC3);
+  }
+  if(s->ambientcolour >= 0)
+  {
+    SetShaderValue(s->shader, s->ambientcolour, ambient, SHADER_UNIFORM_VEC3);
+  }
+  if(s->cameraposition >= 0)
+  {
+    SetShaderValue(s->shader, s->cameraposition, camera, SHADER_UNIFORM_VEC3);
+  }
+  if(s->lightviewproj >= 0)
+  {
+    SetShaderValueMatrix(s->shader, s->lightviewproj, v->lightviewproj);
+  }
+  if(s->shadowmap >= 0)
+  {
+    int slot = APP_SHADOWSLOT;
+    SetShaderValue(s->shader, s->shadowmap, &slot, SHADER_UNIFORM_INT);
+  }
+  if(s->shadowtexel >= 0)
+  {
+    float texel[2] = {1.0f / (float)APP_SHADOWSIZE, 1.0f / (float)APP_SHADOWSIZE};
+    SetShaderValue(s->shader, s->shadowtexel, texel, SHADER_UNIFORM_VEC2);
+  }
+  if(s->shadowenabled >= 0)
+  {
+    float enabled = (v->shadowactive && v->gfxshadowready) ? 1.0f : 0.0f;
+    SetShaderValue(s->shader, s->shadowenabled, &enabled, SHADER_UNIFORM_FLOAT);
+  }
+  if(s->pointcount >= 0)
+  {
+    SetShaderValue(s->shader, s->pointcount, &v->lightcount, SHADER_UNIFORM_INT);
+  }
+  for(int i = 0; i < APP_MAXPOINTLIGHTS; i++)
+  {
+    if(s->pointpos[i] >= 0)
+    {
+      SetShaderValue(s->shader, s->pointpos[i], v->lightpos[i], SHADER_UNIFORM_VEC3);
+    }
+    if(s->pointcol[i] >= 0)
+    {
+      SetShaderValue(s->shader, s->pointcol[i], v->lightcol[i], SHADER_UNIFORM_VEC3);
+    }
+    if(s->pointrange[i] >= 0)
+    {
+      SetShaderValue(s->shader, s->pointrange[i], &v->lightrange[i], SHADER_UNIFORM_FLOAT);
+    }
+  }
+  if(s->time >= 0)
+  {
+    SetShaderValue(s->shader, s->time, &time, SHADER_UNIFORM_FLOAT);
+  }
+}
+
+/* Step 6: the shadow pass. Before the world draws, the
+   scene's blocks are rendered once from the sun's point
+   of view into the shadow framebuffer's depth texture:
+   an orthographic box 96 m wide around the player, the
+   sun 90 m back along its own direction. The matrix
+   that places them (lightviewproj) is the very matrix
+   the lit shader looks the depth up with, so cast and
+   lookup cannot drift apart. Glass and water blocks do
+   not cast - a solid shadow under a glass block would
+   be a lie the eye catches at once. At night (or when
+   the framebuffer never completed) the pass is skipped
+   and shadowactive stays FALSE, which switches the
+   lookup off in the shader. Peers and the built-in home
+   are not in this pass: only map blocks cast. */
+static void APP_RENDERSHADOWS(APP *v)
+{
+  v->shadowactive = FALSE;
+  if(!v->gfxshadowready || !v->map || !v->blockmodels)
+  {
+    return;
+  }
+  if(v->daylight.sunintensity <= 0.01f || v->daylight.suny <= 0.02f)
+  {
+    return;
+  }
+  Vector3 centre = (Vector3){v->px, v->py, v->pz};
+  Vector3 eye = (Vector3){centre.x + v->daylight.sunx * 90.0f,
+                          centre.y + v->daylight.suny * 90.0f,
+                          centre.z + v->daylight.sunz * 90.0f};
+  Matrix view = MatrixLookAt(eye, centre, (Vector3){0.0f, 1.0f, 0.0f});
+  Matrix proj = MatrixOrtho(-48.0, 48.0, -48.0, 48.0, 1.0, 200.0);
+  v->lightviewproj = MatrixMultiply(view, proj);
+  if(v->gfxdepthlightvp >= 0)
+  {
+    SetShaderValueMatrix(v->gfxdepth, v->gfxdepthlightvp, v->lightviewproj);
+  }
+  rlEnableFramebuffer(v->gfxshadowfbo);
+  rlViewport(0, 0, APP_SHADOWSIZE, APP_SHADOWSIZE);
+  rlClearColor(255, 255, 255, 255);
+  rlClearScreenBuffers();
+  for(int i = 0; i < v->map->count; i++)
+  {
+    WORLDMAPBLOCK *block = &v->map->blocks[i];
+    if(!block->used || !v->blockmodelused || !v->blockmodelused[i])
+    {
+      continue;
+    }
+    if(block->material == WORLDMAPMATERIAL_GLASS || block->material == WORLDMAPMATERIAL_WATER)
+    {
+      continue;
+    }
+    Vector3 position;
+    Matrix transform = APP_BLOCKTRANSFORM(block, &position);
+    Model *model = &v->blockmodels[i];
+    for(int j = 0; j < model->meshCount; j++)
+    {
+      DrawMesh(model->meshes[j], v->gfxdepthmaterial, transform);
+    }
+  }
+  rlDisableFramebuffer();
+  rlViewport(0, 0, GetScreenWidth(), GetScreenHeight());
+  v->shadowactive = TRUE;
+}
+
+/* Step 6: the sky itself - the sky shader on a sphere
+   that travels with the camera, drawn first inside the
+   3D pass with backface culling off (the camera sits
+   inside it). The uniforms are this frame's daylight:
+   horizon and zenith colours, the sun for its disc and
+   glow, and the star strength. */
+static void APP_DRAWSKY(APP *v, Camera3D camera)
+{
+  if(!v->gfxready || v->gfxskymodel.meshCount == 0)
+  {
+    return;
+  }
+  float top[3] = {v->daylight.zenithr / 255.0f, v->daylight.zenithg / 255.0f, v->daylight.zenithb / 255.0f};
+  float horizon[3] = {v->daylight.skyr / 255.0f, v->daylight.skyg / 255.0f, v->daylight.skyb / 255.0f};
+  float sundir[3] = {v->daylight.sunx, v->daylight.suny, v->daylight.sunz};
+  float suncol[3] = {v->daylight.sunr * v->daylight.sunintensity,
+                     v->daylight.sung * v->daylight.sunintensity,
+                     v->daylight.sunb * v->daylight.sunintensity};
+  if(v->gfxskytop >= 0)
+  {
+    SetShaderValue(v->gfxsky, v->gfxskytop, top, SHADER_UNIFORM_VEC3);
+  }
+  if(v->gfxskyhorizon >= 0)
+  {
+    SetShaderValue(v->gfxsky, v->gfxskyhorizon, horizon, SHADER_UNIFORM_VEC3);
+  }
+  if(v->gfxskysun >= 0)
+  {
+    SetShaderValue(v->gfxsky, v->gfxskysun, sundir, SHADER_UNIFORM_VEC3);
+  }
+  if(v->gfxskysuncolour >= 0)
+  {
+    SetShaderValue(v->gfxsky, v->gfxskysuncolour, suncol, SHADER_UNIFORM_VEC3);
+  }
+  if(v->gfxskystar >= 0)
+  {
+    SetShaderValue(v->gfxsky, v->gfxskystar, &v->daylight.staralpha, SHADER_UNIFORM_FLOAT);
+  }
+  Matrix transform = MatrixTranslate(camera.position.x, camera.position.y, camera.position.z);
+  rlDisableBackfaceCulling();
+  for(int j = 0; j < v->gfxskymodel.meshCount; j++)
+  {
+    DrawMesh(v->gfxskymodel.meshes[j],
+             v->gfxskymodel.materials[v->gfxskymodel.meshMaterial[j]], transform);
+  }
+  rlEnableBackfaceCulling();
+}
+
 /* Step 3: the world as data. Every block of the API map
    is drawn at its map position plus the offset its script
    drives (the front door slides on its offset); colour is
@@ -1503,23 +2505,15 @@ static void APP_DRAWHOME(void)
    whatever the map's colour alpha says. A block whose
    model could not be built falls back to the plain
    DrawCube/DrawSphere of steps 1-4; a mesh without a
-   model draws nothing. */
+   model draws nothing.
+   Step 6: the models all draw through the one lit
+   shader (APP_DRAWWORLD has already fed it the frame's
+   sun, ambient, shadow and point lights); what differs
+   per block is set here, per draw - the emissive
+   factor, the specular pair for the block's material,
+   and whether its material carries a normal map. */
 static void APP_DRAWMAP(APP *v)
 {
-  if(v->gfxready)
-  {
-    float time = (float)GetTime();
-    if(v->gfxwatertime >= 0)
-    {
-      SetShaderValue(v->gfxwater, v->gfxwatertime, &time, SHADER_UNIFORM_FLOAT);
-    }
-    if(v->gfxmetalcamera >= 0)
-    {
-      float camera[3] = {v->px, v->py + 1.62f, v->pz};
-      SetShaderValue(v->gfxmetal, v->gfxmetalcamera, camera, SHADER_UNIFORM_VEC3);
-    }
-  }
-
   for(int i = 0; i < v->map->count; i++)
   {
     WORLDMAPBLOCK *block = &v->map->blocks[i];
@@ -1527,7 +2521,8 @@ static void APP_DRAWMAP(APP *v)
     {
       continue;
     }
-    Vector3 position = (Vector3){block->px + block->offx, block->py + block->offy, block->pz + block->offz};
+    Vector3 position;
+    Matrix transform = APP_BLOCKTRANSFORM(block, &position);
     Color colour = (Color){(unsigned char)block->r, (unsigned char)block->g,
                            (unsigned char)block->b, (unsigned char)block->a};
     if(block->material == WORLDMAPMATERIAL_GLASS)
@@ -1542,9 +2537,45 @@ static void APP_DRAWMAP(APP *v)
     if(v->blockmodels && i < v->blockmodelcount && v->blockmodelused && v->blockmodelused[i])
     {
       Model *model = &v->blockmodels[i];
-      Matrix transform = MatrixMultiply(
-        MatrixTranslate(position.x, position.y, position.z),
-        MatrixRotateXYZ((Vector3){block->rotx * DEG2RAD, block->roty * DEG2RAD, block->rotz * DEG2RAD}));
+      if(v->gfxready)
+      {
+        APPLITSHADER *s = block->material == WORLDMAPMATERIAL_WATER ? &v->gfxwater : &v->gfxlit;
+        float emissive = block->material == WORLDMAPMATERIAL_EMISSIVE ? 1.0f : 0.0f;
+        float specular[2] = {0.12f, 24.0f}; /* matte */
+        if(block->material == WORLDMAPMATERIAL_METAL)
+        {
+          specular[0] = 0.85f;
+          specular[1] = 64.0f;
+        }
+        else if(block->material == WORLDMAPMATERIAL_GLASS)
+        {
+          specular[0] = 0.7f;
+          specular[1] = 48.0f;
+        }
+        else if(block->material == WORLDMAPMATERIAL_WATER)
+        {
+          specular[0] = 0.55f;
+          specular[1] = 90.0f;
+        }
+        else if(block->material == WORLDMAPMATERIAL_EMISSIVE)
+        {
+          specular[0] = 0.0f;
+          specular[1] = 1.0f;
+        }
+        float usenormal = (v->blockhasnormal && v->blockhasnormal[i]) ? 1.0f : 0.0f;
+        if(s->emissive >= 0)
+        {
+          SetShaderValue(s->shader, s->emissive, &emissive, SHADER_UNIFORM_FLOAT);
+        }
+        if(s->specular >= 0)
+        {
+          SetShaderValue(s->shader, s->specular, specular, SHADER_UNIFORM_VEC2);
+        }
+        if(s->usenormal >= 0)
+        {
+          SetShaderValue(s->shader, s->usenormal, &usenormal, SHADER_UNIFORM_FLOAT);
+        }
+      }
       for(int j = 0; j < model->meshCount; j++)
       {
         Material *material = &model->materials[model->meshMaterial[j]];
@@ -1592,8 +2623,52 @@ static void APP_DRAWWORLD(APP *v)
   camera.fovy = 65.0f;
   camera.projection = CAMERA_PERSPECTIVE;
 
-  ClearBackground(SKYBLUE);
+  /* Step 6: this frame's daylight. The map's sky name
+     decides: `space` pins the fixed space sky, anything
+     else (and the map-less fallback home) follows the
+     clock - the system local time, which is the family
+     timezone the design's world time means. */
+  if(v->map && v->map->sky == WORLDMAPSKY_SPACE)
+  {
+    DAYLIGHT_SPACE(&v->daylight);
+  }
+  else
+  {
+    DAYLIGHT_NOW(&v->daylight);
+  }
+
+  /* The shadow pass runs before the frame's own drawing:
+     it renders into its framebuffer, not the screen. */
+  if(v->map)
+  {
+    APP_RENDERSHADOWS(v);
+  }
+  else
+  {
+    v->shadowactive = FALSE;
+  }
+
+  ClearBackground((Color){(unsigned char)v->daylight.skyr, (unsigned char)v->daylight.skyg,
+                          (unsigned char)v->daylight.skyb, 255});
   BeginMode3D(camera);
+
+  APP_DRAWSKY(v, camera);
+
+  /* The lit shader's frame uniforms and the shadow map's
+     texture unit, set once for everything lit this
+     frame: the ground model and the map's blocks. */
+  if(v->map && v->gfxready)
+  {
+    float time = (float)GetTime();
+    APP_COLLECTLIGHTS(v);
+    APP_SETFRAMEUNIFORMS(v, &v->gfxlit, time);
+    APP_SETFRAMEUNIFORMS(v, &v->gfxwater, time);
+    if(v->gfxshadowready)
+    {
+      rlActiveTextureSlot(APP_SHADOWSLOT);
+      rlEnableTexture(v->gfxshadowdepth);
+    }
+  }
 
   /* While a map is loaded the built-in ground drops
      5 cm: a map's own ground ends at y=0 (the New York
@@ -1606,10 +2681,42 @@ static void APP_DRAWWORLD(APP *v)
      ground block) keeps this plane as its lawn, 5 cm
      lower and visually unchanged. With no map loaded
      the built-in home keeps plane and grid at y=0,
-     exactly as before. */
+     exactly as before.
+     Step 6: in a map world the plane is the lit ground
+     model now, so the sun lights it, the blocks' shadows
+     fall on it and the lamps pool on it at night; the
+     grid lines stay plain lines over it. */
   if(v->map)
   {
-    DrawPlane((Vector3){0.0f, -0.05f, 0.0f}, (Vector2){80.0f, 80.0f}, (Color){110, 170, 90, 255});
+    if(v->gfxready && v->gfxgroundready)
+    {
+      float emissive = 0.0f;
+      float specular[2] = {0.05f, 8.0f};
+      float usenormal = 0.0f;
+      if(v->gfxlit.emissive >= 0)
+      {
+        SetShaderValue(v->gfxlit.shader, v->gfxlit.emissive, &emissive, SHADER_UNIFORM_FLOAT);
+      }
+      if(v->gfxlit.specular >= 0)
+      {
+        SetShaderValue(v->gfxlit.shader, v->gfxlit.specular, specular, SHADER_UNIFORM_VEC2);
+      }
+      if(v->gfxlit.usenormal >= 0)
+      {
+        SetShaderValue(v->gfxlit.shader, v->gfxlit.usenormal, &usenormal, SHADER_UNIFORM_FLOAT);
+      }
+      v->gfxgroundmodel.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = (Color){110, 170, 90, 255};
+      for(int j = 0; j < v->gfxgroundmodel.meshCount; j++)
+      {
+        DrawMesh(v->gfxgroundmodel.meshes[j],
+                 v->gfxgroundmodel.materials[v->gfxgroundmodel.meshMaterial[j]],
+                 MatrixTranslate(0.0f, -0.05f, 0.0f));
+      }
+    }
+    else
+    {
+      DrawPlane((Vector3){0.0f, -0.05f, 0.0f}, (Vector2){80.0f, 80.0f}, (Color){110, 170, 90, 255});
+    }
     APP_DRAWGRIDAT(-0.05f);
   }
   else
@@ -1624,6 +2731,10 @@ static void APP_DRAWWORLD(APP *v)
   else
   {
     APP_DRAWHOME();
+  }
+  if(v->gfxshadowready)
+  {
+    rlActiveTextureSlot(0);
   }
 
   for(int i = 0; i < APP_MAXPEERS; i++)
@@ -1725,17 +2836,31 @@ static void APP_DRAWWORLD(APP *v)
      where the map came from; step 4 adds a paused script
      and its reason, when one tripped its budget. */
   {
-    char debug[1024];
+    char debug[1152];
     char paused[300] = "";
     if(v->scripts && v->scripts->pausedcount > 0)
     {
       snprintf(paused, sizeof(paused), " - script gepauzeerd: %.240s", v->scripts->lasterror);
     }
+    /* step 6: which sky is overhead, and at daynight the
+       clock the sun is following */
+    char skytxt[48] = "";
+    if(v->map && v->map->sky == WORLDMAPSKY_SPACE)
+    {
+      snprintf(skytxt, sizeof(skytxt), " - lucht: ruimte");
+    }
+    else
+    {
+      time_t now = time(NULL);
+      struct tm local;
+      localtime_r(&now, &local);
+      snprintf(skytxt, sizeof(skytxt), " - lucht: dag/nacht %02d:%02d", local.tm_hour, local.tm_min);
+    }
     snprintf(debug, sizeof(debug),
-             "FPS %d - service %.1f ms (max %.1f ms) - pakketten/s: controle %d, beweging %d, chat %d, pcm %d, overig %d - verbinding verbroken: %dx - %.200s%s",
+             "FPS %d - service %.1f ms (max %.1f ms) - pakketten/s: controle %d, beweging %d, chat %d, pcm %d, overig %d - verbinding verbroken: %dx - %.200s%s%s",
              GetFPS(), v->servicelastms, v->servicemaxms,
              v->showncontrol, v->shownmovement, v->shownchat, v->shownpcm, v->shownother,
-             v->disconnects, v->mapstatus, paused);
+             v->disconnects, v->mapstatus, paused, skytxt);
     DrawText(debug, 16, 42, 16, DARKGRAY);
     if(v->client && !WEBSOCKETCLIENT_ISCONNECTED(v->client))
     {
@@ -1889,6 +3014,13 @@ void APP_RUN(APP *v)
       if(v->chatopen)
       {
         APP_UPDATEWORLDCHAT(v);
+        /* step 8: typing is no reason to hover - gravity
+           keeps its grip while the chat is open, with no
+           wish and no jump. */
+        if(v->welcomed)
+        {
+          APP_APPLYPHYSICS(v, 0.0f, 0.0f, FALSE, dt);
+        }
       }
       else
       {

@@ -46,3 +46,20 @@ BOOL COMMONS_POINTINFRONT(float camerapx, float camerapy, float camerapz,
    with the mesh's other arrays. NULL when vertexcount
    <= 0 or there is no memory. */
 unsigned char *COMMONS_MESHCOLOURS(int vertexcount);
+
+/* Turns a height field into a tangent-space normal map
+   (step 6): heights is width*rows floats (any scale,
+   e.g. a texture's luminance), rgb receives width*rows*3
+   bytes of normal-map RGB - (128,128,255) is a flat
+   surface, the convention every normal map uses. The
+   slopes come from the height differences (a Sobel
+   read of the field), scaled by strength: strength 0
+   always yields a flat map, larger values carve deeper
+   relief. The field wraps at its edges, so a tiling
+   texture's normal map tiles with it and no seam shows
+   where the texture repeats. A height that grows
+   towards +x tilts the normal towards -x; one that
+   grows towards +row (down the image) tilts it towards
+   +y, the way the generated textures are drawn. Pure
+   math, no raylib, so the suite pins it directly. */
+void COMMONS_NORMALFROMHEIGHT(const float *heights, int width, int rows, float strength, unsigned char *rgb);

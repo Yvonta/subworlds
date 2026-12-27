@@ -3,8 +3,11 @@
 *How smart objects work in the Subworlds client, and how to write
 their JavaScript (QuickJS) scripts. This manual describes the build
 as it is: the step 3 map document, publishing flow and client fetch
-(§2); step 4, slice 1 scripts; plus the step 5 additions (mesh
-shapes, rotation, built-in textures and materials — §7). Everything
+(§2); step 4, slice 1 scripts; the step 5 additions (mesh
+shapes, rotation, built-in textures and materials — §7); and the
+step 6 additions (a sun with shadows, block lights, a sky that
+follows the clock, normal maps and external texture files — §8).
+Everything
 below is taken from the code (the API's `src/map.c` and
 `src/httpserver.c`; the client's `src/worldmap.c`,
 `src/smartscript.c`, `src/apiclient.c` and `src/app.c`) and from
@@ -34,7 +37,7 @@ runtime, so a script can only ever touch its own block.
 One honest line about scope: in this build the scripts run in the
 client only, for presentation. Server-side execution and editing
 blocks from inside the world are later steps — they are **not** in
-this build (see §9 for the full list of limits).
+this build (see §10 for the full list of limits).
 
 ---
 
@@ -272,7 +275,7 @@ Two honest edges in the current validator:
   document with valid geometry and a broken block or script
   can therefore publish successfully; whether the client
   keeps, skips or rejects that block is governed by §3 and
-  §8. A green publish is a geometry verdict, not a scene
+  §9. A green publish is a geometry verdict, not a scene
   verdict.
 
 ### 2.6 Versions and the `geometryhash`
@@ -483,8 +486,9 @@ including that other half, publishing and loading.)
 | `colour` | yes | `[r, g, b]`, or `[r, g, b, a]` with an alpha. Each channel 0–255; values outside that range are clamped to it. |
 | `label` | no | Text shown floating over the block. At most 159 characters are kept. |
 | `rotation` | no | `[rx, ry, rz]` in **degrees**, around the block's own centre (§7). A malformed one is ignored. |
-| `texture` | no | The **name** of a built-in texture: `brick`, `wood`, `stone`, `asphalt`, `grass`, `glass`, `metal` (§7). An unknown name falls back to flat colour, with one log line. |
+| `texture` | no | The **name** of a texture: one of the built-ins (`brick`, `wood`, `stone`, `asphalt`, `grass`, `glass`, `metal`), or the name of an external image file (§7, §8.5). A name is a plain name, never a path — only lowercase letters, digits, `-` and `_`, and it may not start with `-` or `_`. A name that breaks those rules is refused, with one log line, and the block draws flat. A clean name with no built-in and no file behind it also draws flat, with one log line. |
 | `material` | no | The **name** of a built-in material: `matte`, `glass`, `metal`, `emissive`, `water` (§7). An unknown name falls back to `matte`, with one log line. |
+| `light` | no | An **object** that makes the block a point light (§8.3): `{"colour": [r, g, b], "intensity": 1.0, "range": 6}`. Colour 0–255 (default a warm `[255, 200, 140]`), intensity 0–4 (default 1; 0 is a light that is off), range in metres (default 6). Every field is optional and clamps to its range. A `light` that is not an object is ignored. A script can drive the same values with `setLight` (§4). |
 | `vertices` | mesh only | The mesh's corners as one flat array of `[x, y, z]` triples, **relative to the block's position** (§7). At most 8192 vertices. |
 | `indices` | mesh only | One flat array of vertex numbers, three per triangle. At most 24576. Every number must name an existing vertex. |
 | `normals` | no | One `[x, y, z]` per vertex. When absent, the client computes flat normals from the indices. |
@@ -494,6 +498,13 @@ including that other half, publishing and loading.)
 
 Unknown extra fields in an entry are ignored, so a newer map does
 not break an older client.
+
+**One field lives on the document, not on a block:** `"sky"`
+names the world's sky — `"daynight"` (the default: the sun
+cycle of §8) or `"space"` (a fixed black sky with stars, for
+other regions and planets). It sits beside `objects` in the
+document, like this: `{"sky": "space", "objects": [...]}`. An
+unknown name falls back to `daynight`, with one log line.
 
 **Practical note:** inside the map JSON, the script is a single
 string, so newlines are written as `\n` and quotes as `\"`. The
@@ -544,8 +555,11 @@ gives each script the following functions — and nothing else.
 | `setOffset(x, y, z)` | Moves the block **visually** by this offset from its map position. The map position itself never moves. This is how the door slides. |
 | `getRotation()` | Returns `[rx, ry, rz]` — the block's current rotation in degrees. Starts at the map's `rotation` (or `[0, 0, 0]`). |
 | `setRotation(rx, ry, rz)` | Turns the block **visually** around its own centre, in degrees. Like the offset, it never moves the map position — and it never changes Axon's geometry (§7). |
+| `setLight(r, g, b)` | Makes the block a **point light** of that colour (0–255, like `setColour`), at the default intensity 1 and range 6 m. Two optional arguments follow the map's `light` shape: `setLight(r, g, b, intensity, range)` — intensity 0–4 (**0 switches the light off**), range in metres (0.5–30). Values clamp exactly as the map's do. Needs at least the three colour numbers; with fewer, nothing happens. See §8.3. |
+| `getLight()` | Returns `[r, g, b, intensity, range]` — the block's light in the same units `setLight` takes. A block that is not a light returns an **empty array**. |
+| `timeOfDay()` | The local time of day as a number: hours in `[0, 24)` — `18.5` is half past six in the evening. This is the same clock the sun follows (§8.1), so a lamp that switches on when `timeOfDay()` passes 18 agrees with the sky. (`now()` cannot do this: it counts seconds since you entered the world.) |
 | `now()` | The world clock: seconds since you entered the world. Starts at 0 and counts up while you are in the world. |
-| `log(text)` | Writes a line to the client's log, prefixed with the block's id: `script frontdoor: <text>`. See §8 for where the log goes. |
+| `log(text)` | Writes a line to the client's log, prefixed with the block's id: `script frontdoor: <text>`. See §9 for where the log goes. |
 | `fields` | Not a function but a value: the block's `fields` object from the map, or `{}` when the block has none. Read your starting values from it, e.g. `fields.slidespeed`. |
 
 ### Events your script can define
@@ -699,14 +713,18 @@ How it works:
 
 A small sphere next to the front door. It is dim while nobody is
 around and lights up warm when you come near; walk away and it
-dims again. No state, no tick — just the two edge events.
+dims again. Since step 6 it does not only *look* lit: the block
+carries a `light` of its own, so while you stand there it
+actually lights the porch around it (§8.3). No state, no tick —
+just the two edge events.
 
 Map entry:
 
 ```json
 {"id": "porchlamp", "type": "sphere",
- "position": [1.8, 1.6, -2.6], "size": [0.25],
- "colour": [80, 70, 60],
+ "position": [-4.2, 1.6, -3.5], "size": [0.35],
+ "colour": [80, 70, 60], "label": "porch lamp",
+ "light": {"colour": [255, 196, 110], "intensity": 0, "range": 7},
  "script": "..."}
 ```
 
@@ -715,20 +733,29 @@ Script:
 ```js
 function onApproach() {
   setColour(255, 196, 110);
+  setLight(255, 196, 110, 1.6, 7);
 }
 function onLeave() {
   setColour(80, 70, 60);
+  setLight(255, 196, 110, 0, 7);
 }
 ```
 
 How it works:
 
-- The colour in the map (`80, 70, 60`) is the lamp at rest.
-- `onApproach` fires once when you step within 2.5 m, and sets
-  the warm "on" colour. Because it fires only on the edge, it
-  does not keep re-setting the colour while you stand there.
-- `onLeave` fires once when you step out of range and restores
-  the resting colour.
+- The `light` in the map declares the lamp a point light that
+  starts **off**: intensity 0, a warm colour, a range of 7 m.
+  The colour in the map (`80, 70, 60`) is the lamp ball at rest.
+- `onApproach` fires once when you step within 2.5 m.
+  `setColour` makes the ball itself glow warm, and `setLight`
+  switches its light on at intensity 1.6 — the ground and the
+  wall beside it catch the light. Because the event fires only
+  on the edge, neither call keeps repeating while you stand
+  there.
+- `onLeave` fires once when you step out of range: the resting
+  colour returns, and `setLight(..., 0, 7)` turns the light off
+  again (intensity 0 — the light stays declared, at the same
+  colour and range, ready for the next approach).
 
 ### 6.4 A welcome sign (new)
 
@@ -891,10 +918,17 @@ client's built-in textures:
 
 The client **generates** these procedurally when it
 starts — the same pattern on every machine, no image
-files, nothing downloaded. A map only ever *names* a
-texture; image data never travels in a map. An unknown
-name falls back to the block's flat colour, with one log
-line (`worldmap: block '<id>': unknown texture ...`).
+files, nothing downloaded. Since step 6 they are
+generated at **1024×1024**, and each one gets a
+**normal map** generated beside it from the same
+pattern, so brick mortar sinks and stone stands proud
+under a low sun (§8.4). A map only ever *names* a
+texture; image data never travels in a map. A name
+that is not built in is looked up as an **external
+image file** (§8.5); a clean name with no file behind
+it falls back to the block's flat colour, with one log
+line, and a name that breaks the name rules (a path,
+a `..`, uppercase) is refused the same way.
 
 The block's `colour` tints the texture (a `[40, 110,
 180]` water plane is the texture seen through blue).
@@ -908,14 +942,15 @@ texture wraps each face once — and a mesh uses its own
 
 | Name | What it does |
 |---|---|
-| `matte` | The default look of steps 1–4: flat colour or texture, nothing more. |
-| `glass` | Transparent — the block draws at about 0.35 alpha, so you see through it. |
-| `metal` | A built-in shader: one directional light with a diffuse term and a specular highlight that moves as you walk. |
-| `emissive` | A built-in shader: unlit and brighter than matte — the block glows with its own colour. |
-| `water` | A built-in shader: the texture coordinates drift and wobble with time, a soft glint walks over the surface, at about 0.8 alpha. |
+| `matte` | The plain surface: colour or texture, lit by the sun, the sky's ambient and the block lights like everything else (§8), with only a faint sheen. |
+| `glass` | Transparent — the block draws at about 0.35 alpha, so you see through it. It is lit like the rest, and it casts no shadow. |
+| `metal` | The same lighting with a strong specular highlight that moves as you walk — brushed metal under the day's light. |
+| `emissive` | Unlit and brighter than the light around it — the block glows with its own colour, at noon and at midnight alike. (It *looks* like a lamp; to also *light* the world around it, give the block a `light` — §8.3.) |
+| `water` | The texture coordinates drift and wobble with time and a soft glint walks over the surface, at about 0.8 alpha — under the same sun as everything else. It casts no shadow. |
 
-The shaders behind `metal`, `emissive` and `water` are
-small GLSL programs **compiled into the client**. A map
+Since step 6 all five are settings of **one lighting
+shader compiled into the client** (the water name keeps
+a variant of it for its drifting coordinates). A map
 can only name a material — shader code never arrives as
 map data, exactly as image data never does. An unknown
 name falls back to `matte`, with one log line.
@@ -929,7 +964,191 @@ carried.
 
 ---
 
-## 8. Finding problems
+## 8. Light, sky and time of day (step 6)
+
+Step 6 gives the world a sun. Every block — and the ground it
+stands on — is lit by the same light now: a directional sun
+that follows the time of day and casts shadows, an ambient
+term from the sky, and point lights that blocks themselves
+carry. Over it all sits a drawn sky that follows the same
+clock.
+
+### 8.1 The sun and the clock
+
+A world's time is the family timezone with a real day/night
+cycle — that was settled in the design round, and in this
+client it means the **system local time** of the machine the
+client runs on. The sun rises in the east at 06:00, stands
+highest at 12:00 and sets in the west at 18:00, tilted a
+little towards the south so shadows never fall in a flat
+line. Its colour warms as it sinks — white-gold high up,
+deep orange on the horizon — and the sky's ambient light
+follows: a neutral grey by day, a low blue-grey at night
+(never pitch black; the world stays readable). There is no
+season and no latitude: every day is an equinox.
+
+**Shadows.** The sun casts them from a shadow map: once per
+frame the world's blocks are drawn from the sun's point of
+view into a 2048×2048 depth map, covering a 96 m square
+around you, and the lit scene reads it back. Consequences
+worth knowing:
+
+- Only **map blocks** cast and receive shadows (and the
+  ground plane receives them). The built-in fallback house
+  and the other participants' capsules are drawn the way
+  they always were — unlit.
+- **Glass and water blocks do not cast.** A solid shadow
+  under a glass block would be a lie the eye catches.
+- Walk more than ~48 m from a block and its shadow is
+  outside the map; the block itself is still lit.
+- At night there is nothing to cast with: the shadow pass
+  sleeps and the world is lit by the ambient and the lamps.
+
+The client's debug line (the second line in the window)
+says which sky is overhead and, at `daynight`, the clock
+the sun is following: ` - lucht: dag/nacht 18:24` or
+` - lucht: ruimte` (the on-screen texts are Dutch).
+
+### 8.2 The sky
+
+The sky is a drawn skybox, not a backdrop colour: a
+gradient between the horizon and the zenith, the sun's
+disc and glow, and stars that fade in as the day fails.
+The map names it with one top-level field:
+
+```json
+{"sky": "daynight", "objects": [...]}
+```
+
+| Name | What you see |
+|---|---|
+| `daynight` | The day/night cycle of §8.1 — day gradient, sunset warmth, night darkness **with stars**. The default when the map names no sky. |
+| `space` | For other regions and planets: a fixed black sky with the stars full on, and a steady sun from a fixed direction. No cycle — it is always the same clear night up there, lit well enough to work by. |
+
+An unknown name falls back to `daynight`, with one log
+line. The Upworld and the login scene keep their own
+fixed look; the sky belongs to worlds.
+
+### 8.3 Block lights
+
+A block can be a lamp. The map declares it with the
+`light` field (§3):
+
+```json
+{"id": "gardenlamp", "type": "sphere",
+ "position": [-6, 0.5, 4], "size": [0.22],
+ "colour": [255, 214, 140], "material": "emissive",
+ "light": {"colour": [255, 200, 130], "intensity": 1.2, "range": 6}}
+```
+
+| Part | Meaning |
+|---|---|
+| `colour` | `[r, g, b]`, 0–255 — the light's colour. Default a warm `[255, 200, 140]`. |
+| `intensity` | How strongly it burns, 0–4. Default 1. **0 is a light that is off** — declared, but dark. |
+| `range` | How far the light reaches, in metres (0.5–30). Default 6. Inside the range the light fades with distance; at the edge it is gone. |
+
+The light sits at the block's centre (plus the offset its
+script drives, so a sliding lamp carries its light along).
+It lights every lit surface around it — other blocks and
+the ground — but it does **not** make the block itself
+glow: that is what the `emissive` material is for, and a
+convincing lamp usually pairs the two, like the garden
+lamp above.
+
+**The nearest eight burn.** A world may declare any number
+of lights, but at most **8** of them light the scene at
+once: the eight nearest to you, re-picked every frame. A
+ninth lamp further away simply does not light (its block
+still draws, and still glows if it is emissive) until you
+walk closer and it joins the eight.
+
+**Scripts drive lights too.** `setLight` / `getLight`
+(§4) write and read exactly the values above, in the same
+units, so a lamp can follow the day:
+
+```js
+function onTick(dt) {
+  var t = timeOfDay();
+  var night = (t < 6.5 || t >= 17.5);
+  setLight(255, 190, 110, night ? 1.8 : 0, 9);
+}
+```
+
+That is the demo lamp of `seed/lighting-demo.sql` in
+essence: on at dusk, off at dawn, agreeing with the sky
+because `timeOfDay()` and the sun read the same clock.
+§6.3's porch lamp is the same idea on approach instead of
+on the clock.
+
+### 8.4 Normal maps
+
+Every texture now carries a **normal map** — a second
+image that says, per pixel, which way the surface leans,
+so a low sun rakes across brick mortar and stone joints
+instead of sliding over a flat print. The client
+**generates** the normal map from the texture itself: the
+pattern's brightness is read as a height field (dark
+mortar sinks, bright stone stands proud) and converted to
+normals. That is an honest approximation — the relief
+follows the pattern, which for the built-in textures is
+exactly where the relief should be — but it is not
+hand-authored depth, and a photograph's normal map
+follows its light and shade, not its true shape.
+
+For an external texture (§8.5) you can supply the real
+thing: a file named `<name>_normal.png` (or `.jpg`)
+beside the texture is used as its normal map, in the
+usual tangent-space colours (flat is `128, 128, 255`).
+Without one, the generated map stands in.
+
+### 8.5 External textures: your own images
+
+A texture name that is not built in can be an image file
+of your own — a photograph of real brick is the obvious
+use. The client looks the name up **once**, when the
+world loads, in this order:
+
+1. a `textures` folder **beside the config file** you
+   started the client with,
+2. a `textures` folder **beside the executable**,
+3. a `textures` folder in the **working directory**.
+
+In each folder, `<name>.png` wins over `<name>.jpg`. The
+first file found wins, and a file found under a
+**built-in's name overrides the built-in**: drop a real
+photograph in as `textures/brick.png` and every brick
+block in every world wears it. The log tells you when a
+file serves: `step 6: texture 'brick' komt uit bestand
+...` (the client's log lines are Dutch), and whether its
+normal map came from a `<name>_normal` file or was
+generated.
+
+The rules that keep this safe are the name rules of §3:
+a texture name is a **plain name, never a path** — only
+lowercase letters, digits, `-` and `_`, never starting
+with `-` or `_`. There is no way to write a name that
+points outside those three folders: `../secret`, `a/b`
+and `Brick` are all refused with one log line
+(`worldmap: block '<id>': invalid texture name ...`) and
+the block draws flat. A clean name that no folder
+answers draws flat too, with its own log line
+(`step 6: texture '<name>' niet gevonden ...`).
+
+Images larger than **2048** pixels in a dimension are
+scaled down to fit before they are uploaded; anything
+raylib can load as PNG or JPEG works. Textures are
+looked up per name once per run — replacing a file means
+restarting the client.
+
+The seed `seed/lighting-demo.sql` puts §8 in one tiny
+world: the stone ground and brick wall under the moving
+sun, the dusk lamp, a metal box for the glint, a glass
+box, and the garden lamp. Load it into its own world and
+come back at a different hour.
+
+---
+
+## 9. Finding problems
 
 **A paused script.** Look at the debug line — the second line in
 the client window. When a script has been paused it ends with:
@@ -988,14 +1207,37 @@ text.
   wrong length, an index count that is not a multiple of
   3, a non-finite number, or a mesh over the caps. The
   skip line in the log names the block.
-- *Texture or material looks plain* — the name is probably
-  misspelled. The log carries one line per block:
-  `worldmap: block '<id>': unknown texture '<name>', flat
-  colour used` (or `unknown material ... matte used`).
+- *Texture or material looks plain* — read the name's log
+  lines. For a texture there are three ways to end up flat:
+  the name breaks the name rules
+  (`worldmap: block '<id>': invalid texture name '<name>',
+  flat colour used` — a path, a `..`, an uppercase letter),
+  a clean name found no built-in and no file
+  (`step 6: texture '<name>' niet gevonden ...`), or the
+  name is a built-in after all and the block's colour is
+  doing the plainness. For a material:
+  `worldmap: block '<id>': unknown material ... matte used`.
+- *The world looks dark or flat* — check the clock first:
+  at night the sun is down by design, and the debug line
+  shows the time the sun follows (`lucht: dag/nacht
+  18:24`). A world that should ignore the clock can pin
+  the `space` sky instead (§8.2).
+- *A lamp does not light* — is its `intensity` above 0
+  (a map light at 0 and a script's `setLight(..., 0, ...)`
+  are both off)? Is it within its `range` of the surface
+  you are looking at? And is it among the **nearest 8**
+  lights — a ninth lamp further away does not light
+  (§8.3). Remember the light does not make its own block
+  glow; that is the `emissive` material's half of the job.
+- *No shadows* — at night there are none to cast (§8.1).
+  By day, shadows only come from map blocks within ~48 m.
+  If the log carries `step 6: schaduwkaart niet
+  beschikbaar` at startup, the shadow map itself failed
+  on this machine and the world runs without shadows.
 
 ---
 
-## 9. Limits of this version
+## 10. Limits of this version
 
 Honest boundaries of this build:
 
@@ -1027,10 +1269,24 @@ Honest boundaries of this build:
 - **Rotation is visual only.** It turns what you see, never
   Axon's geometry: sound and movement keep following the
   unrotated rooms and walls of the map's other half (§7).
-- **Textures and materials are a fixed built-in set.** A map
-  names them; it cannot bring its own images or shader code.
-  Custom textures (an image of your own as a surface) would
-  be a later step, with its own safety questions.
+- **Textures are built-in or files, never map data.** A map
+  names a texture; the surface itself is one of the seven
+  generated built-ins or an image file from a `textures`
+  folder beside the client (§8.5). Shader code likewise
+  never comes from a map: the materials are names for
+  settings of the client's own lighting shader.
+- **Light has edges.** The sun's shadows cover a 96 m
+  square around you and come only from map blocks; at
+  most 8 block lights burn at once, the nearest ones
+  (§8.3); the fallback house and other participants are
+  drawn unlit; and the day/night cycle is an equinox —
+  no seasons, no latitude, the same 06:00/18:00 every
+  day of the year.
+- **Normal maps are generated, not authored.** A built-in
+  texture's relief is computed from its own pattern, and
+  an external texture's from its brightness, unless you
+  supply a `<name>_normal` file (§8.4). The relief follows
+  the image, which is usually right and sometimes not.
 - **Transparency is simple.** `glass` and `water` draw with
   one alpha value; the client does not sort transparent
   blocks against each other, so two see-through blocks

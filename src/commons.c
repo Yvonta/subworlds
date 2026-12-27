@@ -100,3 +100,39 @@ unsigned char *COMMONS_MESHCOLOURS(int vertexcount)
     memset(colours, 0xff, (size_t)vertexcount * 4u);
     return colours;
 }
+
+void COMMONS_NORMALFROMHEIGHT(const float *heights, int width, int rows, float strength, unsigned char *rgb)
+{
+    if(!heights || !rgb || width <= 0 || rows <= 0)
+    {
+        return;
+    }
+    for(int y = 0; y < rows; y++)
+    {
+        int yup = (y + rows - 1) % rows;
+        int ydown = (y + 1) % rows;
+        for(int x = 0; x < width; x++)
+        {
+            int xleft = (x + width - 1) % width;
+            int xright = (x + 1) % width;
+            /* Sobel: the weighted difference across each
+               axis. The wrap keeps a tiling field
+               seamless. */
+            float dx = (heights[yup * width + xright] + 2.0f * heights[y * width + xright] + heights[ydown * width + xright])
+                     - (heights[yup * width + xleft] + 2.0f * heights[y * width + xleft] + heights[ydown * width + xleft]);
+            float dy = (heights[ydown * width + xleft] + 2.0f * heights[ydown * width + x] + heights[ydown * width + xright])
+                     - (heights[yup * width + xleft] + 2.0f * heights[yup * width + x] + heights[yup * width + xright]);
+            float nx = -dx * strength * 0.25f;
+            float ny = dy * strength * 0.25f;
+            float nz = 1.0f;
+            float length = sqrtf(nx * nx + ny * ny + nz * nz);
+            nx /= length;
+            ny /= length;
+            nz /= length;
+            unsigned char *out = rgb + ((size_t)y * (size_t)width + (size_t)x) * 3u;
+            out[0] = (unsigned char)((nx * 0.5f + 0.5f) * 255.0f + 0.5f);
+            out[1] = (unsigned char)((ny * 0.5f + 0.5f) * 255.0f + 0.5f);
+            out[2] = (unsigned char)((nz * 0.5f + 0.5f) * 255.0f + 0.5f);
+        }
+    }
+}

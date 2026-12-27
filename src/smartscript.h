@@ -16,6 +16,20 @@
  *   getRotation() -> [rx, ry, rz]  setRotation(rx, ry, rz)
  *                                (step 5; degrees, the map's
  *                                rotation first)
+ *   setLight(r, g, b [, intensity [, range]])
+ *                                (step 6: the block as a
+ *                                point light - colour 0-255,
+ *                                intensity 0-4, range in
+ *                                metres; the map's `light`
+ *                                object in call form)
+ *   getLight()  -> [r, g, b, intensity, range], or an
+ *                                empty array when the block
+ *                                is not a light
+ *   timeOfDay() -> the local time of day in hours,
+ *                                [0, 24) (step 6; the clock
+ *                                daylight.c drives the sun
+ *                                with, so a lamp can follow
+ *                                dusk)
  *   now()       -> world clock, seconds since world entry
  *   log("...")  -> the client's log, prefixed with the id
  *   fields      -> the block's `fields` object from the map

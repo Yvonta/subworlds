@@ -41,6 +41,33 @@
  * the shaders itself, so no image or shader code ever
  * arrives as map data. Every block draws through its own
  * raylib Model. No avatars, no world editing yet.
+ *
+ * Step 6 gives the world light: one unified lighting
+ * path for every block - a directional sun that follows
+ * the time of day (daylight.c; the world's time is the
+ * family timezone) and casts shadows from a shadow-map
+ * pass, an ambient term, and per-block point lights (a
+ * block's `light` field, or a script's setLight; the
+ * nearest APP_MAXPOINTLIGHTS burn). The sky is a drawn
+ * skybox that follows the same clock - day gradient,
+ * sunset warmth, night with stars - and a map may name
+ * the `space` sky instead: black, with the stars full
+ * on, for other regions and planets. The built-in
+ * textures are generated at 1024x1024 now, each with a
+ * generated normal map the lighting shader reads, and a
+ * texture name may also resolve to an image file in a
+ * textures/ folder (see APP_RESOLVETEXTURE in app.c);
+ * the map still only names it.
+ *
+ * Step 8 gives the player a body (physics.c): an AABB
+ * that collides with the blocks - boxes exactly, spheres
+ * and meshes by their bounding box, at the position plus
+ * the offset a script drives, so the sliding door blocks
+ * and pushes - with gravity, jumping (Space) and a small
+ * step-up for curbs and door steps. The movement intent
+ * to Axon is unchanged; the physics is the local
+ * prediction growing up, and it stays local (physics.h
+ * spells out what that means for other participants).
  */
 
 #include "raylib.h"
@@ -53,10 +80,68 @@
 #include "audio.h"
 #include "worldmap.h"
 #include "smartscript.h"
+#include "daylight.h"
+#include "physics.h"
 
 #define APP_MAXPEERS 64
 #define APP_MAXCHATLINES 10
 #define APP_CHATLINELENGTH 512
+
+/* Step 6: how many block point lights the lighting
+   shader can burn at once. A world may carry more
+   lights than this; the nearest ones to the camera
+   win, the rest simply do not light (their blocks
+   still draw, and still glow if their material is
+   emissive). */
+#define APP_MAXPOINTLIGHTS 8
+
+/* Step 6: how many distinct external texture names the
+   client resolves per run; the cache is per world load
+   in practice (freed with the rest of the GL state). */
+#define APP_MAXFILETEXTURES 32
+
+/* One compiled lighting shader (app.c) and the
+   locations of the uniforms the frame loop feeds it:
+   the sun and ambient from daylight.c, the shadow map,
+   the per-draw material terms, and the point-light
+   arrays (one location per array element, the shape
+   raylib's own lighting example uses). time is only
+   found on the water variant. A location is -1 when
+   the shader does not declare that uniform. */
+typedef struct {
+    Shader shader;
+    int sundirection;
+    int suncolour;
+    int ambientcolour;
+    int cameraposition;
+    int lightviewproj;
+    int shadowmap;
+    int shadowtexel;
+    int shadowenabled;
+    int emissive;
+    int specular;
+    int usenormal;
+    int pointcount;
+    int time;
+    int pointpos[APP_MAXPOINTLIGHTS];
+    int pointcol[APP_MAXPOINTLIGHTS];
+    int pointrange[APP_MAXPOINTLIGHTS];
+} APPLITSHADER;
+
+/* Step 6: one external texture name, resolved once:
+   the image file the lookup found (or not), its normal
+   map (the file's own <name>_normal, or one generated
+   from the image), and whether the lookup ran at all -
+   a miss is cached too, so a name no file answers is
+   only ever logged and probed once. */
+typedef struct {
+    char name[48];
+    Texture2D diffuse;
+    Texture2D normal;
+    BOOL hasdiffuse;
+    BOOL hasnormal;
+    BOOL resolved;
+} APPFILETEXTURE;
 
 typedef struct {
     BOOL used;
@@ -112,13 +197,48 @@ typedef struct {
        CloseWindow (APP_DESTROY only backstops). */
     Model *blockmodels;
     BOOL *blockmodelused;
+    BOOL *blockhasnormal;       /* step 6: parallel to blockmodels - the block's material carries a normal map */
     int blockmodelcount;
     Texture2D gfxtextures[WORLDMAPTEXTURE_COUNT];
-    Shader gfxmetal;
-    Shader gfxemissive;
-    Shader gfxwater;
-    int gfxwatertime;           /* the water shader's "time" uniform; -1 = not found */
-    int gfxmetalcamera;         /* the metal shader's "cameraPosition" uniform; -1 = not found */
+    Texture2D gfxnormals[WORLDMAPTEXTURE_COUNT]; /* step 6: the generated normal map beside each built-in texture */
+
+    /* step 6 lighting: the two variants of the one lit
+       shader (plain and water), the shadow pass's depth
+       shader and its material, the sky shader and its
+       model, the lit ground model, the shadow framebuffer
+       and its depth texture, and the external-texture
+       cache. daylight is this frame's sun/sky answer
+       (recomputed per frame from the clock or the space
+       sky); lightviewproj and shadowactive are the
+       shadow pass's output for the frame. The point-light
+       scratch arrays hold the nearest lights
+       APP_COLLECTLIGHTS picked for this frame. */
+    APPLITSHADER gfxlit;
+    APPLITSHADER gfxwater;
+    Shader gfxdepth;
+    int gfxdepthlightvp;
+    Material gfxdepthmaterial;
+    Shader gfxsky;
+    int gfxskytop;
+    int gfxskyhorizon;
+    int gfxskysun;
+    int gfxskysuncolour;
+    int gfxskystar;
+    Model gfxskymodel;
+    Model gfxgroundmodel;
+    BOOL gfxgroundready;
+    unsigned int gfxshadowfbo;
+    unsigned int gfxshadowdepth;
+    BOOL gfxshadowready;
+    APPFILETEXTURE gfxfiletextures[APP_MAXFILETEXTURES];
+    int gfxfiletexturecount;
+    DAYLIGHT daylight;
+    Matrix lightviewproj;
+    BOOL shadowactive;
+    float lightpos[APP_MAXPOINTLIGHTS][3];
+    float lightcol[APP_MAXPOINTLIGHTS][3];
+    float lightrange[APP_MAXPOINTLIGHTS];
+    int lightcount;
     BOOL gfxready;
 
     BOOL mapfromapi;
@@ -152,6 +272,25 @@ typedef struct {
     float inputz;
     int inputstate;
     float sendtimer;
+    /* The jump keypress, latched until the next movement
+       intent carries it to Axon (the intent goes out on
+       Axon's tick, the key is read per frame). */
+    BOOL jumplatched;
+
+    /* step 8: the local body that physics.c moves -
+       px/py/pz above mirror it after every step, so the
+       camera, the scripts and the labels keep reading the
+       plain fields. colliders is the frame's scratch list
+       of collision boxes, rebuilt by APP_APPLYPHYSICS
+       from the map's blocks (or the built-in house) in a
+       grow-on-demand buffer. The physics is local only:
+       Axon broadcasts the position its own integration
+       makes of the intent, so other participants see the
+       player at spawn height, unblocked by blocks - see
+       physics.h. */
+    PHYSICS physics;
+    PHYSICSBOX *colliders;
+    int collidercapacity;
 
     APPPEER peers[APP_MAXPEERS];
 

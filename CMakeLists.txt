@@ -105,6 +105,8 @@ add_executable(subworlds
   src/main.c
   src/app.c
   src/config.c
+  src/daylight.c
+  src/physics.c
   src/apiclient.c
   src/audio.c
   src/miniaudioimpl.c
@@ -153,6 +155,8 @@ if(SUBWORLDS_TESTS)
     src/miniaudioimpl.c
     src/worldmap.c
     src/smartscript.c
+    src/daylight.c
+    src/physics.c
     src/commons.c
     src/linkedlist.c
     src/log.c
