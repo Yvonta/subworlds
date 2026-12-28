@@ -1052,7 +1052,8 @@ mariadb yvontaapi < seed/lighting-demo.sql
 
 Step 7 was offered as a rendering night pack (bloom,
 emissive maps, fog) and Dirk picked this one instead:
-**physics**. Until now the player was a ghost — the
+**physics**. (The night pack itself was built later,
+as step 7a — see its own section below.) Until now the player was a ghost — the
 local prediction integrated x/z and the height never
 changed after the spawn, so you walked through every
 wall, door and crate the maps draw, and other people's
@@ -1259,6 +1260,179 @@ ASan/UBSan. The lesson joins step 5.1's: a step that
 touches a new raylib call is only verified once it
 has compiled against the real headers, never the
 stub alone.
+
+## Step 7a — the night pack: bloom, ACES, emissive maps, lit windows, fog, MSAA (Dirk named it, 2026-12-28)
+
+On 2026-12-28 Dirk set the bar for the world: its look
+and feel should one day match GTA VI — and named the
+ladder's first and fourth rungs to build now. This step
+is rung 1's first part (the rendering programme; PBR
+materials and SSAO/particles/weather are 7b/7c, later):
+the step 7 proposed on 2026-12-26 and not chosen then —
+bloom, tone mapping, emissive, fog, MSAA — built now.
+(GLB models are rung 2, avatars rung 3 and last;
+density is rung 4.)
+
+### Emissive maps, and windows that light up
+
+A block's material may now carry an **emissive map**
+beside its diffuse and normal maps: what is bright in
+the map glows in the block's own light, whatever the
+sun is doing. The strength is the material name's, as
+the specular pair was in step 6:
+
+- the **emissive** material burns at full strength
+  (1.35) — in its emissive map when it carries one, in
+  its own colour otherwise, as before but now added
+  over its lit surface instead of replacing it;
+- any other material glows only through an emissive
+  map, at the frame's **window glow** — a daylight
+  answer that is 0 while the day is up, climbs through
+  dusk and stands at 1.5 in the deep night (1.2 under
+  the `space` sky). A city therefore lights itself as
+  the day fails, without any script running.
+
+Two sources serve a block's emissive map:
+
+- **Built in:** the `glass` texture carries one — a
+  16×16 grid of window panes, about half lit warm, a
+  few lit cool, the rest dark, generated with the same
+  deterministic seed as the other patterns. In the
+  city maps the glass bands are the towers' windows,
+  so New York and Neo York now glow after dark on
+  their own. No map changes are needed: any block
+  wearing `glass` (or an external texture with its
+  own emissive file) takes part.
+- **Your own file:** an external texture may bring
+  `<name>_emissive.png|.jpg` in the same folder as
+  its diffuse file — the `<name>_normal` rule's
+  sibling. Unlike the normal map it is never
+  generated from the image: a glow guessed from a
+  photograph's brightness would light the wrong
+  windows. The log says when one serves:
+  `step 7a: texture '...' has an emissive map from
+  file ...`.
+
+### Fog
+
+The lit shader now lays a **distance fog** over
+everything it draws, in the sky's own horizon colour,
+on an exp2 curve (0 at the camera, ~0.70 at 100 m at
+the default density): a city's far towers soften into
+the sky and the world's edge dissolves instead of
+ending at the bounds. Under the `space` sky the
+horizon is near-black, so fog there is a fall into
+darkness. The ground model, the blocks and the water
+all fog; the sky itself does not (it *is* the colour
+things fog towards), and neither do the other
+participants' capsules or the fallback home, which do
+not draw through the lit shader.
+
+A map tunes it with one top-level field beside `sky`:
+
+```json
+{"fog": 0.02, "objects": [...]}
+{"fog": {"density": 0.02}, "objects": [...]}
+{"fog": "off", "objects": [...]}
+```
+
+A bare number and the object form are the same wish;
+the density clamps to 0..0.2 (0 is no fog at all).
+Absent, the client default **0.011** serves — a breath
+of haze at 30 m, the far side of a city well softened
+at 100 m. A value of the wrong shape is ignored with
+one log line and the default serves. The debug line
+does not change; the fog is just there.
+
+### The post chain: bloom and ACES
+
+The world scene (a map world, as the sky and shadows
+already were) now renders into an **HDR scene
+target** — a framebuffer built by hand through rlgl,
+the shadow map's shape, with a half-float colour
+texture — and three small fullscreen shaders finish
+the frame:
+
+1. a **bright pass** keeps only what outshines the
+   lit world (peak above 1.25: the emissive material,
+   the lit windows at night, the sun disc, a hard
+   metal glint), downsampled to half size;
+2. a **separable blur** ping-pongs that between two
+   half-size targets, twice across and down, the
+   second pair at double radius;
+3. the **composite** adds the glow back over the
+   scene and runs the sum through the **ACES filmic**
+   curve at exposure 1.15 — highlights roll off
+   instead of clipping, and night reads as night
+   with colour in it.
+
+Labels and the HUD never enter the chain; they draw
+after the composite, crisp and unbloomed. The debug
+line says which target the chain stands on:
+` - post: hdr` (or ` - post: 8-bit`).
+
+**The fallback ladder** is the shadow fallback's
+shape — each rung costs exactly one log line and the
+world keeps drawing:
+
+- HDR target does not complete → an **8-bit** target
+  serves (bloom and ACES still apply; the glow's
+  headroom is what is lost);
+- blur targets do not complete → **ACES alone**
+  (bloom strength 0);
+- no scene target, or a post shader does not compile
+  → the world **draws direct**, exactly as step 6
+  did — the fog and the emissive maps still apply,
+  since they live in the lit shader, not the chain.
+
+### MSAA
+
+The window now asks for **MSAA 4x**
+(`FLAG_MSAA_4X_HINT`, set before the window opens; a
+hint — a machine that cannot give it runs without,
+and nothing of ours can see the difference to log).
+It smooths everything drawn straight to the window:
+the login and Upworld scenes, and the world itself
+whenever the post chain could not stand. One honest
+limit: the post chain's scene pass renders into its
+own target, and rlgl offers **no multisample render
+target** in either raylib line this client builds
+against (5.5 and master checked) — inside the chain,
+the ACES composite is the finish and edges are the
+target's own. The day a raylib grows a multisample
+render texture, the scene target is where it lands.
+
+### Live test for step 7a (Dirk's machine)
+
+1. Rebuild as usual (`cmake --build build`) and enter
+   New York (v2 or the modern map) **after dark** (or
+   set the machine's clock past 19:00). The debug line
+   should end with ` - post: hdr`. The towers' glass
+   bands should be **lit windows** now, warm panes in
+   a grid, and the neon and emissive signs should
+   **bloom** — a soft halo, not a smear. By day
+   (before ~17:00) the same bands are plain glass
+   again: the windows follow the clock, like the
+   lamps of step 6.
+2. **Fog.** Look down a long street: the far towers
+   soften into the sky's colour instead of ending in
+   a hard silhouette, and the city's edge dissolves.
+   Walk towards them — the haze thins as you close
+   in; it is distance, not a veil over the screen.
+3. **Your own glow.** Drop a dark image with a few
+   bright shapes as `textures/<name>_emissive.png`
+   beside a matching diffuse and give a block that
+   texture name: at night the shapes glow and bloom.
+4. **The fallback.** Nothing to force by hand — if
+   the log ever says the HDR target or the chain did
+   not stand, the world still draws; the picture is
+   step 6's, plus fog. What only your screen can
+   judge: whether the bloom's weight and the ACES
+   curve make dusk *feel* like the night pack
+   promised. The constants (threshold 1.25, bloom
+   0.65, exposure 1.15) are one-line changes in
+   `APP_POSTCOMPOSITE` / the composite shader if your
+   eye wants them elsewhere.
 
 ## What this is not yet
 
@@ -1631,6 +1805,41 @@ lowercase config keys without underscores.
   in the plain, ASan/UBSan and CMake routes; the doors'
   rendering and clicking are Dirk's screen to prove,
   like the rest of the window.
+- Step 7a added 23 checks (**369/369** in the plain,
+  ASan/UBSan and CMake routes, zero warnings): the map
+  parser's `fog` field — absent leaves the wish unset,
+  a bare number and the object form read as the
+  density, `"off"` stores a negative density, 99
+  clamps to 0.2 and −1 floors to 0, a wrong-shaped
+  value (a word, an empty object, a string density) is
+  ignored whole with the blocks intact, and the fog is
+  read without an objects array, like the sky; the
+  daylight answer's **window glow** (0 at noon and at
+  09:00, 1.5 at midnight, ~1.12 at the 18:00 sunset,
+  the space sky's steady 1.2); and the **fog curve**
+  itself (`DAYLIGHT_FOGFACTOR`, the lit shader's twin:
+  0 at the camera and at density 0, ~0.70 at 100 m at
+  the default density, monotonic in distance and
+  density, >0.99 by 300 m). Every new raylib/rlgl call
+  and value the step uses was checked against the real
+  headers of both lines before it was written — the
+  emission map's unit (5, from the real MaterialMapIndex
+  in 5.5 and master), raylib's map binding in the real
+  `rmodels.c` (a material's maps bind to their own
+  texture units; the location table fills only
+  texture0..2, so the shader's texture5 sampler is set
+  by hand, the shadow map's pattern), the half-float
+  pixel format and the raw rlgl texture loader, the
+  render-texture and rectangle shapes, and
+  `FLAG_MSAA_4X_HINT`'s value — and all seventeen
+  client sources compile warning-free against the stub
+  headers (extended with exactly those declarations)
+  and against the real 5.5 and master headers. The
+  shaders themselves are strings: their GLSL was
+  reviewed assembled, but nothing here renders — the
+  bloom's weight, the ACES curve and the lit windows
+  are Dirk's screen to verdict, like every picture
+  before them.
 
 ## Only Dirk's machine can prove
 
@@ -1638,6 +1847,14 @@ lowercase config keys without underscores.
   everything rendering: the Upworld scene, the home, the
   capsules and labels. **Rendering is not proven here** —
   there is no raylib and no display on the build VM.
+- **Step 7a's pictures, whole and entire** (see its live
+  test above): whether the post chain stands on the real
+  driver (` - post: hdr` on the debug line), the lit
+  windows coming up at dusk in New York, the bloom's
+  weight on the neon, the ACES curve's night feel, and
+  the fog softening the city's edge. The parser, the
+  curves and the call shapes are pinned here; no frame
+  has been rendered on this VM.
 - A live session against the local Axon: hello → WELCOME,
   movement of a second participant (a clone, e.g. Bram or
   Gandhi, or Marlon's client), and two-way chat.

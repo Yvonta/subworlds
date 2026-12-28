@@ -506,6 +506,11 @@ other regions and planets). It sits beside `objects` in the
 document, like this: `{"sky": "space", "objects": [...]}`. An
 unknown name falls back to `daynight`, with one log line.
 
+**A second document field arrived with step 7a:** `"fog"`
+sets the world's distance fog (§8.7) — a number (the
+density), `"off"`, or `{"density": <number>}`, beside
+`sky` and `objects`. Absent, the client's default serves.
+
 **Practical note:** inside the map JSON, the script is a single
 string, so newlines are written as `\n` and quotes as `\"`. The
 seed file `seed/familyhome-map.json` shows exactly how this looks;
@@ -1144,6 +1149,74 @@ world: the stone ground and brick wall under the moving
 sun, the dusk lamp, a metal box for the glint, a glass
 box, and the garden lamp. Load it into its own world and
 come back at a different hour.
+
+### 8.6 Emissive maps and lit windows (step 7a)
+
+A block may carry an **emissive map** beside its diffuse
+and normal maps: what is bright in it glows in the
+block's own light, at a strength the material name sets
+(§8.3). The `emissive` material burns at full strength —
+in its emissive map when it has one, in its own colour
+otherwise. Every other material glows only through an
+emissive map, at the frame's **window glow**: 0 while
+the day is up, rising through dusk to 1.5 in the deep
+night (1.2 under the `space` sky). That is how a city
+lights itself after dark without a single script.
+
+The built-in `glass` texture carries such a map — a
+grid of window panes, about half lit warm, a few lit
+cool — so the city maps' glass bands are lit windows
+at night and plain glass by day, with no map change.
+Your own texture can bring one too: put
+`<name>_emissive.png|.jpg` in the same folder as its
+diffuse file (the `<name>_normal` rule of §8.5, in the
+same folder the diffuse was found). It is never
+generated from the image — a glow guessed from a
+photograph's brightness would light the wrong windows.
+The log says when one serves:
+`step 7a: texture '<name>' has an emissive map from
+file ...`.
+
+The glow is also what the post chain (§8.8) blooms:
+a pane lit past the chain's threshold gets a soft halo.
+
+### 8.7 Fog (step 7a)
+
+Everything the lit shader draws — blocks, the ground
+model, water — carries a distance fog in the sky's
+horizon colour: 0 at the camera, about 0.70 at 100 m
+at the default density, on an exp2 curve. A city's far
+side softens into the sky instead of ending in a hard
+silhouette; under the `space` sky the horizon is
+near-black, so fog is a fall into darkness. The sky
+itself, the other participants and the fallback home
+do not fog (they do not draw through the lit shader).
+
+The map's top-level `fog` field (beside `sky`, §3)
+sets the density: a bare number, `\"off\"`, or
+`{\"density\": <number>}`. The number clamps to
+0..0.2; 0 is no fog at all. Absent, the client default
+**0.011** serves. A value of the wrong shape is
+ignored with one log line and the default serves.
+
+### 8.8 The post chain: bloom and ACES (step 7a)
+
+The world scene renders into an HDR target and three
+fullscreen passes finish it: a bright pass keeps what
+outshines the lit world, a separable blur spreads it,
+and the composite adds the glow back and runs the sum
+through the ACES filmic curve — highlights roll off
+instead of clipping. Labels and the HUD draw after the
+chain, crisp and unbloomed; the debug line ends with
+` - post: hdr` while the chain stands. On hardware
+that cannot build the targets the chain steps down —
+an 8-bit target, then ACES alone, then the direct
+step-6 drawing — one log line per step, and the fog
+and emissive maps of §8.6–8.7 still apply, since they
+live in the lit shader, not the chain. The window asks
+for MSAA 4x; it smooths everything drawn straight to
+the window (the login and Upworld scenes, and the
+world whenever the chain could not stand).
 
 ---
 

@@ -107,6 +107,12 @@ void DAYLIGHT_FROMTIME(int hour, int minute, DAYLIGHT *v)
     /* The stars fade in as the day factor falls; by
        mid-morning they are gone entirely. */
     v->staralpha = DAYLIGHT_CLAMPF(1.0f - day * 1.8f, 0.0f, 1.0f);
+
+    /* Step 7a: lit windows follow the same fall - dark
+       while the day is up, warming on through dusk and
+       full (1.5) in the deep night, so a city's glass
+       starts to glow before the stars are fully out. */
+    v->windowglow = DAYLIGHT_CLAMPF((0.72f - day) / 0.72f, 0.0f, 1.0f) * 1.5f;
 }
 
 void DAYLIGHT_SPACE(DAYLIGHT *v)
@@ -129,6 +135,10 @@ void DAYLIGHT_SPACE(DAYLIGHT *v)
     v->ambientg = 0.10f;
     v->ambientb = 0.13f;
     v->staralpha = 1.0f;
+    /* Step 7a: a habitat's windows burn against the
+       black sky - a steady glow, a shade under the
+       daynight cycle's deepest night. */
+    v->windowglow = 1.2f;
     v->skyr = 2;
     v->skyg = 2;
     v->skyb = 6;
@@ -143,4 +153,15 @@ void DAYLIGHT_NOW(DAYLIGHT *v)
     struct tm local;
     localtime_r(&now, &local);
     DAYLIGHT_FROMTIME(local.tm_hour, local.tm_min, v);
+}
+
+float DAYLIGHT_FOGFACTOR(float distance, float density)
+{
+    if(density <= 0.0f || distance <= 0.0f)
+    {
+        return 0.0f;
+    }
+    float x = density * distance;
+    float factor = 1.0f - expf(-x * x);
+    return DAYLIGHT_CLAMPF(factor, 0.0f, 1.0f);
 }

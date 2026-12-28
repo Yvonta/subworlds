@@ -624,6 +624,59 @@ WORLDMAP *WORLDMAP_PARSE(const char *json)
     }
   }
 
+  /* Step 7a: the fog is a top-level wish beside the
+     sky - a bare density number, the string "off", or
+     an object with a "density" number. Anything else
+     is ignored with one log line and the client's
+     default serves (fogset stays FALSE). A density
+     clamps to 0..0.2 like every other map number
+     clamps to its documented range; "off" is stored
+     as a negative density. */
+  cJSON *fog = cJSON_GetObjectItemCaseSensitive(root, "fog");
+  if(fog)
+  {
+    double density = 0.0;
+    BOOL have = FALSE;
+    BOOL off = FALSE;
+    if(cJSON_IsNumber(fog) && isfinite(fog->valuedouble))
+    {
+      density = fog->valuedouble;
+      have = TRUE;
+    }
+    else if(cJSON_IsString(fog) && fog->valuestring && strcmp(fog->valuestring, "off") == 0)
+    {
+      off = TRUE;
+      have = TRUE;
+    }
+    else if(cJSON_IsObject(fog))
+    {
+      cJSON *inner = cJSON_GetObjectItemCaseSensitive(fog, "density");
+      if(inner && cJSON_IsNumber(inner) && isfinite(inner->valuedouble))
+      {
+        density = inner->valuedouble;
+        have = TRUE;
+      }
+    }
+    if(have)
+    {
+      v->fogset = TRUE;
+      if(off)
+      {
+        v->fogdensity = -1.0f;
+      }
+      else
+      {
+        if(density < 0.0) density = 0.0;
+        if(density > 0.2) density = 0.2;
+        v->fogdensity = (float)density;
+      }
+    }
+    else
+    {
+      E("worldmap: fog value not understood - the default fog serves");
+    }
+  }
+
   cJSON *objects = cJSON_GetObjectItemCaseSensitive(root, "objects");
   if(!objects)
   {

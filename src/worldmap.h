@@ -91,6 +91,25 @@
  *     with '-' or '_'. A name with a '/', a '..' or any
  *     other character is refused with one log line and
  *     the block draws flat.
+ *
+ * Step 7a adds fog and glow:
+ *
+ *   "fog": an optional top-level field (beside "sky") -
+ *     the distance fog the lit shader lays over the
+ *     world, in the sky's own horizon colour, so a city
+ *     fades at its edge instead of ending. Three shapes
+ *     are read: a bare number (the fog density), the
+ *     string "off" (no fog), or an object with a
+ *     "density" number. Density clamps to 0..0.2; 0 is
+ *     no fog. Absent, the client default (0.011) serves;
+ *     a value of the wrong shape is ignored with one log
+ *     line and the default serves.
+ *   Emissive maps ride along with textures, named the
+ *     same way as everything else: the built-in `glass`
+ *     texture carries a lit-windows map whose glow
+ *     follows the time of day, and an external texture
+ *     may bring its own as `<name>_emissive.png|.jpg`
+ *     beside the diffuse file.
  */
 
 #include "commons.h"
@@ -181,6 +200,13 @@ typedef struct {
     WORLDMAPBLOCK *blocks;
     int count;
     int sky;                /* step 6: WORLDMAPSKY_*; daynight when the map names none */
+    /* step 7a: the map's fog wish. fogset is FALSE when
+       the document named no fog (the client's default
+       density then serves); when set, fogdensity is the
+       density, clamped 0..0.2, and a negative value is
+       the map's "off". */
+    BOOL fogset;
+    float fogdensity;
 } WORLDMAP;
 
 /* Parses a map document (the mapget data.map object as

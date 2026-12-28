@@ -28,6 +28,12 @@
  * is no season and no latitude: every day is an equinox.
  * A later step can argue about solstices; this one only
  * had to make dusk feel like dusk.
+ *
+ * Step 7a adds the night side of the same answer: how
+ * strongly a city's windows glow (windowglow, fed to
+ * the lit shader's emissive maps) and the distance-fog
+ * curve (DAYLIGHT_FOGFACTOR, the C twin of the fog the
+ * lit shader applies).
  */
 
 typedef struct {
@@ -37,6 +43,7 @@ typedef struct {
     float sunintensity;         /* the sun's strength for the shader (dayfactor-shaped) */
     float ambientr, ambientg, ambientb; /* ambient light colour, 0..1 */
     float staralpha;            /* 0..1: how visible the stars are */
+    float windowglow;           /* step 7a: how strongly lit windows glow (0 by day, up to 1.5 at night) */
     int skyr, skyg, skyb;       /* sky colour at the horizon, 0..255 */
     int zenithr, zenithg, zenithb; /* sky colour overhead, 0..255 */
 } DAYLIGHT;
@@ -54,3 +61,14 @@ void DAYLIGHT_SPACE(DAYLIGHT *v);
 /* Reads the system local time and forwards it to
    DAYLIGHT_FROMTIME. */
 void DAYLIGHT_NOW(DAYLIGHT *v);
+
+/* Step 7a: the fog curve the lit shader applies - the
+   fraction of a fragment's own colour that distance fog
+   replaces with the fog colour (the sky's horizon
+   colour), as an exp2 curve over the distance in
+   metres and the fog density. 0 at the camera, growing
+   towards 1 far away; a density of 0 (or less) is no
+   fog at all. This function is the shader formula's
+   twin in C, so the suite can pin the curve the GPU
+   runs: keep the two in step. */
+float DAYLIGHT_FOGFACTOR(float distance, float density);

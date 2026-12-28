@@ -445,6 +445,12 @@ static void APP_STOPTALK(APP *v, BOOL sendend)
      texture2    the block's normal map (the material's
                  normal map; only sampled when the block
                  has one - useNormal says so)
+     texture5    the block's emissive map (the material's
+                 emission map, step 7a; only sampled when
+                 the block has one - useEmissiveMap says
+                 so, and APP_LOADLITSHADER points the
+                 sampler at unit 5 once, the shadowMap
+                 pattern below)
      shadowMap   the sun's shadow map, bound by hand to
                  texture unit APP_SHADOWSLOT before the
                  blocks draw (units 0-2 are raylib's own
@@ -489,7 +495,20 @@ static const char *APP_GLSLLITVERT =
 /* The lit fragment shader, without its version line:
    APP_GFXENSURE prefixes "#version 330" for the plain
    variant and "#version 330" + "#define WATER 1" for
-   the water one. */
+   the water one.
+   Step 7a extends the ending: a block may carry an
+   emissive map (texture5 - raylib binds a material's
+   emission map to texture unit 5, and APP_LOADLITSHADER
+   points this sampler at that unit once), sampled when
+   useEmissiveMap says the block has one; the emissive
+   uniform is the strength the material's name earns
+   (the emissive material burns, a windows map follows
+   the night, the rest stay dark). Over the lit and
+   glowing whole lies the distance fog: an exp2 curve
+   towards fogColour, the sky's horizon colour, so a
+   city's far edge dissolves into the sky instead of
+   ending - DAYLIGHT_FOGFACTOR in daylight.c is this
+   formula's twin, pinned by the suite. */
 static const char *APP_GLSLLITFRAG =
   "in vec2 fragTexCoord;\n"
   "in vec4 fragColor;\n"
@@ -499,6 +518,7 @@ static const char *APP_GLSLLITFRAG =
   "out vec4 finalColor;\n"
   "uniform sampler2D texture0;\n"
   "uniform sampler2D texture2;\n"
+  "uniform sampler2D texture5;\n"
   "uniform sampler2D shadowMap;\n"
   "uniform vec4 colDiffuse;\n"
   "uniform vec3 sunDirection;\n"
@@ -509,6 +529,9 @@ static const char *APP_GLSLLITFRAG =
   "uniform vec2 shadowTexel;\n"
   "uniform float useNormal;\n"
   "uniform float emissive;\n"
+  "uniform float useEmissiveMap;\n"
+  "uniform vec3 fogColour;\n"
+  "uniform float fogDensity;\n"
   "uniform vec2 specular;\n"
   "uniform vec3 pointPositions[8];\n"
   "uniform vec3 pointColours[8];\n"
@@ -577,7 +600,17 @@ static const char *APP_GLSLLITFRAG =
   "        light += pointColours[i] * (attenuation * pointdiffuse);\n"
   "    }\n"
   "    vec3 lit = base.rgb * light;\n"
-  "    finalColor = vec4(mix(lit, base.rgb * 1.35, emissive), base.a);\n"
+  "    vec3 emission = base.rgb;\n"
+  "    if(useEmissiveMap > 0.5) emission = texture(texture5, uv).rgb;\n"
+  "    vec3 colour = lit + emission * emissive;\n"
+  "    if(fogDensity > 0.0)\n"
+  "    {\n"
+  "        float fogdistance = distance(cameraPosition, fragPosition);\n"
+  "        float fogx = fogDensity * fogdistance;\n"
+  "        float fogfactor = 1.0 - exp(-fogx * fogx);\n"
+  "        colour = mix(colour, fogColour, clamp(fogfactor, 0.0, 1.0));\n"
+  "    }\n"
+  "    finalColor = vec4(colour, base.a);\n"
   "}\n";
 
 /* The shadow pass's own pair: the vertex shader places
@@ -650,6 +683,86 @@ static const char *APP_GLSLSKYFRAG =
   "        colour += vec3(0.85, 0.92, 1.0) * (star * point * starAlpha * (0.4 + 0.6 * skyHash(cell + 19.0)));\n"
   "    }\n"
   "    finalColor = vec4(colour, 1.0);\n"
+  "}\n";
+
+/* ---- Step 7a: the post chain -------------------------
+   The world scene renders into an HDR target; three
+   small fullscreen shaders finish the frame. The bright
+   pass keeps only what outshines the lit world (the
+   emissive material, the lit windows at night, the sun
+   disc, a metal glint), the separable blur softens it
+   in two half-size targets, and the composite adds the
+   glow back and runs the sum through the ACES filmic
+   curve - the night-perspective finish step 6's flat
+   output lacked. All three share one vertex shader
+   (raylib's default fullscreen shape). The labels and
+   the HUD never enter the chain: they draw after the
+   composite, crisp and unbloomed. */
+static const char *APP_GLSLPOSTVERT =
+  "#version 330\n"
+  "in vec3 vertexPosition;\n"
+  "in vec2 vertexTexCoord;\n"
+  "in vec4 vertexColor;\n"
+  "uniform mat4 mvp;\n"
+  "out vec2 fragTexCoord;\n"
+  "out vec4 fragColor;\n"
+  "void main()\n"
+  "{\n"
+  "    fragTexCoord = vertexTexCoord;\n"
+  "    fragColor = vertexColor;\n"
+  "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+  "}\n";
+
+static const char *APP_GLSLBRIGHTFRAG =
+  "#version 330\n"
+  "in vec2 fragTexCoord;\n"
+  "in vec4 fragColor;\n"
+  "out vec4 finalColor;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform float threshold;\n"
+  "void main()\n"
+  "{\n"
+  "    vec3 colour = texture(texture0, fragTexCoord).rgb;\n"
+  "    float peak = max(colour.r, max(colour.g, colour.b));\n"
+  "    float weight = clamp((peak - threshold) / 0.75, 0.0, 1.0);\n"
+  "    finalColor = vec4(colour * weight * weight, 1.0);\n"
+  "}\n";
+
+static const char *APP_GLSLBLURFRAG =
+  "#version 330\n"
+  "in vec2 fragTexCoord;\n"
+  "in vec4 fragColor;\n"
+  "out vec4 finalColor;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform vec2 direction;\n"
+  "void main()\n"
+  "{\n"
+  "    vec3 sum = texture(texture0, fragTexCoord).rgb * 0.227027;\n"
+  "    sum += texture(texture0, fragTexCoord + direction * 1.384615).rgb * 0.3162162;\n"
+  "    sum += texture(texture0, fragTexCoord - direction * 1.384615).rgb * 0.3162162;\n"
+  "    sum += texture(texture0, fragTexCoord + direction * 3.230769).rgb * 0.0702703;\n"
+  "    sum += texture(texture0, fragTexCoord - direction * 3.230769).rgb * 0.0702703;\n"
+  "    finalColor = vec4(sum, 1.0);\n"
+  "}\n";
+
+static const char *APP_GLSLCOMPOSITEFRAG =
+  "#version 330\n"
+  "in vec2 fragTexCoord;\n"
+  "in vec4 fragColor;\n"
+  "out vec4 finalColor;\n"
+  "uniform sampler2D texture0;\n"
+  "uniform sampler2D bloomTexture;\n"
+  "uniform float bloomStrength;\n"
+  "uniform float exposure;\n"
+  "vec3 aces(vec3 x)\n"
+  "{\n"
+  "    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
+  "}\n"
+  "void main()\n"
+  "{\n"
+  "    vec3 colour = texture(texture0, fragTexCoord).rgb;\n"
+  "    colour += texture(bloomTexture, fragTexCoord).rgb * bloomStrength;\n"
+  "    finalColor = vec4(aces(colour * exposure), 1.0);\n"
   "}\n";
 
 /* A tiny deterministic generator for the texture
@@ -854,6 +967,74 @@ static const float APP_NORMALSTRENGTH[WORLDMAPTEXTURE_COUNT] = {
   1.2f  /* metal */
 };
 
+/* Step 7a: which built-in textures carry an emissive
+   map. Only glass: in the city maps the glass bands ARE
+   the towers' windows, so glass's emissive map is a
+   grid of window panes, and the frame loop's
+   windowglow (daylight.c) decides how many of them
+   read as lit. The other textures have no windows to
+   light; their emissive slot stays empty and their
+   blocks only glow under the emissive material, in
+   their own colour, as step 6's did. */
+static BOOL APP_HASEMISSIVE(int texture)
+{
+  return texture == WORLDMAPTEXTURE_GLASS;
+}
+
+/* Step 7a: the emissive map that belongs to a built-in
+   texture - for glass, a 16x16 grid of window panes
+   over black: about half the panes lit warm (an office
+   still working), a few lit cool, the rest dark, each
+   with its own brightness, drawn with the same
+   deterministic generator as the diffuse patterns so
+   every machine's city lights the same windows. The
+   shader multiplies the whole map by the frame's
+   windowglow, so by day the map is multiplied by 0
+   and the panes simply are not there. The caller owns
+   the returned image. Only call when APP_HASEMISSIVE
+   says the texture has one. */
+static Image APP_MAKEEMISSIVE(int texture)
+{
+  const int size = 1024;
+  unsigned int seed = 977u + (unsigned int)texture * 613u;
+  Image image = GenImageColor(size, size, (Color){0, 0, 0, 255});
+  if(texture == WORLDMAPTEXTURE_GLASS)
+  {
+    const int cell = size / 16;
+    const int inset = 5;
+    for(int row = 0; row < 16; row++)
+    {
+      for(int col = 0; col < 16; col++)
+      {
+        unsigned int roll = APP_GFXRAND(&seed) % 100u;
+        Color pane = {0, 0, 0, 255};
+        if(roll < 48)
+        {
+          /* lit warm, each pane its own brightness */
+          unsigned int level = 70u + APP_GFXRAND(&seed) % 30u;
+          pane = (Color){(unsigned char)(255u * level / 100u),
+                         (unsigned char)((168u + APP_GFXRAND(&seed) % 40u) * level / 100u),
+                         (unsigned char)((96u + APP_GFXRAND(&seed) % 44u) * level / 100u), 255};
+        }
+        else if(roll < 55)
+        {
+          /* lit cool - a screen, a cleaner light */
+          unsigned int level = 55u + APP_GFXRAND(&seed) % 25u;
+          pane = (Color){(unsigned char)(172u * level / 100u),
+                         (unsigned char)(208u * level / 100u),
+                         (unsigned char)(255u * level / 100u), 255};
+        }
+        if(pane.r || pane.g || pane.b)
+        {
+          ImageDrawRectangle(&image, col * cell + inset, row * cell + inset,
+                             cell - 2 * inset, cell - 2 * inset, pane);
+        }
+      }
+    }
+  }
+  return image;
+}
+
 /* ---- Step 6: external textures -----------------------
    A texture name a map uses may also be an image file.
    The lookup runs once per name (the answer, hit or
@@ -956,9 +1137,10 @@ static BOOL APP_LOADTEXTUREFILE(const char *dir, const char *name, Image *image,
    file is scaled to fit 2048, uploaded with mipmaps and
    trilinear filtering, and given its normal map - the
    sibling <name>_normal file when there is one, a
-   generated one otherwise. A miss leaves hasdiffuse
-   FALSE; the caller falls back to the built-in of the
-   same name, or to flat colour. */
+   generated one otherwise - and, step 7a, its emissive
+   map when a sibling <name>_emissive file exists. A
+   miss leaves hasdiffuse FALSE; the caller falls back
+   to the built-in of the same name, or to flat colour. */
 static void APP_RESOLVEFILETEXTURE(APP *v, APPFILETEXTURE *entry)
 {
   entry->resolved = TRUE;
@@ -991,6 +1173,17 @@ static void APP_RESOLVEFILETEXTURE(APP *v, APPFILETEXTURE *entry)
     {
       normalimage = APP_MAKENORMAL(image, 1.2f);
     }
+    /* step 7a: the emissive map is the sibling
+       <name>_emissive file only - unlike the normal
+       map it is never generated from the image: a glow
+       guessed from a photograph's brightness would
+       light the wrong windows. */
+    Image emissiveimage = {0};
+    char emissivename[64];
+    char emissivepath[768] = "";
+    snprintf(emissivename, sizeof(emissivename), "%s_emissive", entry->name);
+    BOOL emissivefromfile = APP_LOADTEXTUREFILE(dirs[d], emissivename, &emissiveimage,
+                                                emissivepath, (int)sizeof(emissivepath));
     entry->diffuse = LoadTextureFromImage(image);
     GenTextureMipmaps(&entry->diffuse);
     SetTextureFilter(entry->diffuse, TEXTURE_FILTER_TRILINEAR);
@@ -1002,6 +1195,18 @@ static void APP_RESOLVEFILETEXTURE(APP *v, APPFILETEXTURE *entry)
       SetTextureFilter(entry->normal, TEXTURE_FILTER_TRILINEAR);
       entry->hasnormal = entry->normal.id > 0;
       UnloadImage(normalimage);
+    }
+    if(emissivefromfile && emissiveimage.data)
+    {
+      entry->emissive = LoadTextureFromImage(emissiveimage);
+      GenTextureMipmaps(&entry->emissive);
+      SetTextureFilter(entry->emissive, TEXTURE_FILTER_TRILINEAR);
+      entry->hasemissive = entry->emissive.id > 0;
+      UnloadImage(emissiveimage);
+      if(entry->hasemissive)
+      {
+        E("step 7a: texture '%s' has an emissive map from file %s", entry->name, emissivepath);
+      }
     }
     UnloadImage(image);
     if(entry->hasdiffuse)
@@ -1046,13 +1251,19 @@ static APPFILETEXTURE *APP_FINDFILETEXTURE(APP *v, const char *name, BOOL knownb
    image file (which also overrides a built-in of the
    same name), then the built-in, then nothing - the
    block draws with its flat colour. *hasnormal says
-   whether *normal carries a real normal map. */
+   whether *normal carries a real normal map;
+   *hasemissive (step 7a) the same for *emissive - a
+   file's <name>_emissive beside the file's diffuse,
+   else the built-in texture's own emissive map. */
 static void APP_RESOLVETEXTURE(APP *v, WORLDMAPBLOCK *block,
-                               Texture2D *diffuse, Texture2D *normal, BOOL *hasnormal)
+                               Texture2D *diffuse, Texture2D *normal, BOOL *hasnormal,
+                               Texture2D *emissive, BOOL *hasemissive)
 {
   *diffuse = (Texture2D){0};
   *normal = (Texture2D){0};
   *hasnormal = FALSE;
+  *emissive = (Texture2D){0};
+  *hasemissive = FALSE;
   if(!block->texturename[0])
   {
     return;
@@ -1067,6 +1278,11 @@ static void APP_RESOLVETEXTURE(APP *v, WORLDMAPBLOCK *block,
       *normal = file->normal;
       *hasnormal = TRUE;
     }
+    if(file->hasemissive)
+    {
+      *emissive = file->emissive;
+      *hasemissive = TRUE;
+    }
     return;
   }
   if(block->texture != WORLDMAPTEXTURE_NONE)
@@ -1074,11 +1290,23 @@ static void APP_RESOLVETEXTURE(APP *v, WORLDMAPBLOCK *block,
     *diffuse = v->gfxtextures[block->texture];
     *normal = v->gfxnormals[block->texture];
     *hasnormal = TRUE;
+    if(v->gfxemissives[block->texture].id > 0)
+    {
+      *emissive = v->gfxemissives[block->texture];
+      *hasemissive = TRUE;
+    }
   }
 }
 
 /* Compiles one variant of the lit shader and reads out
-   every uniform location the frame loop feeds. */
+   every uniform location the frame loop feeds. The
+   emissive map's sampler (texture5) is pointed at
+   texture unit 5 once, here: raylib binds a material's
+   emission map to that unit on every draw, but its
+   own location table only fills texture0..2 for a
+   custom shader, so the sampler is ours to set - the
+   same shape as the shadow map's slot, set per frame
+   in APP_SETFRAMEUNIFORMS. */
 static void APP_LOADLITSHADER(APPLITSHADER *out, const char *fragmentsource)
 {
   memset(out, 0, sizeof(APPLITSHADER));
@@ -1092,10 +1320,19 @@ static void APP_LOADLITSHADER(APPLITSHADER *out, const char *fragmentsource)
   out->shadowtexel = GetShaderLocation(out->shader, "shadowTexel");
   out->shadowenabled = GetShaderLocation(out->shader, "shadowEnabled");
   out->emissive = GetShaderLocation(out->shader, "emissive");
+  out->emissivemap = GetShaderLocation(out->shader, "texture5");
+  out->useemissivemap = GetShaderLocation(out->shader, "useEmissiveMap");
+  out->fogcolour = GetShaderLocation(out->shader, "fogColour");
+  out->fogdensity = GetShaderLocation(out->shader, "fogDensity");
   out->specular = GetShaderLocation(out->shader, "specular");
   out->usenormal = GetShaderLocation(out->shader, "useNormal");
   out->pointcount = GetShaderLocation(out->shader, "pointCount");
   out->time = GetShaderLocation(out->shader, "time");
+  if(out->emissivemap >= 0)
+  {
+    int unit = 5; /* MATERIAL_MAP_EMISSION's texture unit */
+    SetShaderValue(out->shader, out->emissivemap, &unit, SHADER_UNIFORM_INT);
+  }
   for(int i = 0; i < APP_MAXPOINTLIGHTS; i++)
   {
     char name[64];
@@ -1106,6 +1343,94 @@ static void APP_LOADLITSHADER(APPLITSHADER *out, const char *fragmentsource)
     snprintf(name, sizeof(name), "pointRanges[%d]", i);
     out->pointrange[i] = GetShaderLocation(out->shader, name);
   }
+}
+
+/* Step 7a: builds one post-chain target by hand
+   through rlgl, the shadow framebuffer's shape, so the
+   colour texture can be half-float (HDR) instead of
+   the 8 bits LoadRenderTexture would give. hdr asks
+   for the half-float format; depth asks for a depth
+   texture beside the colour (only the scene target
+   needs one). On any failure everything built so far
+   is unloaded again and FALSE comes back - the caller
+   degrades (8-bit, then no post at all) instead of
+   drawing into a broken target. The pieces are also
+   wrapped as a RenderTexture2D, so BeginTextureMode
+   draws into the target like any render texture. */
+static BOOL APP_POSTTARGETCREATE(APPPOSTTARGET *t, int width, int height, BOOL hdr, BOOL depth)
+{
+  memset(t, 0, sizeof(APPPOSTTARGET));
+  t->width = width;
+  t->height = height;
+  unsigned int fbo = rlLoadFramebuffer();
+  if(fbo == 0)
+  {
+    return FALSE;
+  }
+  int format = hdr ? RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16A16
+                   : RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+  t->colour = rlLoadTexture(NULL, width, height, format, 1);
+  if(t->colour == 0)
+  {
+    rlUnloadFramebuffer(fbo);
+    return FALSE;
+  }
+  Texture2D colourwrap = (Texture2D){t->colour, width, height, 1,
+                                     hdr ? PIXELFORMAT_UNCOMPRESSED_R16G16B16A16
+                                         : PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+  SetTextureFilter(colourwrap, TEXTURE_FILTER_BILINEAR);
+  rlEnableFramebuffer(fbo);
+  rlFramebufferAttach(fbo, t->colour, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+  unsigned int depthid = 0;
+  if(depth)
+  {
+    depthid = rlLoadTextureDepth(width, height, false);
+    if(depthid > 0)
+    {
+      rlFramebufferAttach(fbo, depthid, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+    }
+  }
+  BOOL complete = FALSE;
+  if(!depth || depthid > 0)
+  {
+    complete = rlFramebufferComplete(fbo);
+  }
+  rlDisableFramebuffer();
+  if(!complete)
+  {
+    if(depthid > 0)
+    {
+      rlUnloadTexture(depthid);
+    }
+    rlUnloadTexture(t->colour);
+    rlUnloadFramebuffer(fbo);
+    memset(t, 0, sizeof(APPPOSTTARGET));
+    return FALSE;
+  }
+  t->depth = depthid;
+  t->target = (RenderTexture2D){fbo, colourwrap,
+                                (Texture2D){depthid, width, height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8}};
+  t->ready = TRUE;
+  return TRUE;
+}
+
+/* Step 7a: unloads a post target built by
+   APP_POSTTARGETCREATE (nothing when it never stood). */
+static void APP_POSTTARGETFREE(APPPOSTTARGET *t)
+{
+  if(t->target.id > 0)
+  {
+    rlUnloadFramebuffer(t->target.id);
+  }
+  if(t->colour > 0)
+  {
+    rlUnloadTexture(t->colour);
+  }
+  if(t->depth > 0)
+  {
+    rlUnloadTexture(t->depth);
+  }
+  memset(t, 0, sizeof(APPPOSTTARGET));
 }
 
 /* Builds the built-in textures (with their normal maps)
@@ -1130,6 +1455,17 @@ static void APP_GFXENSURE(APP *v)
     SetTextureFilter(v->gfxnormals[i], TEXTURE_FILTER_TRILINEAR);
     UnloadImage(normalimage);
     UnloadImage(image);
+    /* step 7a: the emissive map beside the diffuse,
+       for the textures that carry one (glass: the lit
+       windows) */
+    if(APP_HASEMISSIVE(i))
+    {
+      Image emissiveimage = APP_MAKEEMISSIVE(i);
+      v->gfxemissives[i] = LoadTextureFromImage(emissiveimage);
+      GenTextureMipmaps(&v->gfxemissives[i]);
+      SetTextureFilter(v->gfxemissives[i], TEXTURE_FILTER_TRILINEAR);
+      UnloadImage(emissiveimage);
+    }
   }
 
   /* the two lit variants from the one fragment source */
@@ -1181,8 +1517,77 @@ static void APP_GFXENSURE(APP *v)
     E("step 6: shadow map not available - the world runs without shadows");
   }
 
+  /* Step 7a: the post chain. The scene target first -
+     half-float (HDR) where the hardware completes it,
+     plain 8-bit where it does not, and no chain at all
+     where neither completes: the world then draws
+     direct, exactly as step 6 did. The blur targets
+     follow at half size in the scene's format; without
+     them the composite still runs (ACES alone, bloom
+     strength 0). Each degradation costs one log line,
+     the shadow fallback's shape. */
+  {
+    int postwidth = GetScreenWidth();
+    int postheight = GetScreenHeight();
+    if(postwidth > 0 && postheight > 0
+       && APP_POSTTARGETCREATE(&v->gfxscene, postwidth, postheight, TRUE, TRUE))
+    {
+      v->gfxpostready = TRUE;
+      v->gfxscenehdr = TRUE;
+    }
+    else if(postwidth > 0 && postheight > 0
+            && APP_POSTTARGETCREATE(&v->gfxscene, postwidth, postheight, FALSE, TRUE))
+    {
+      v->gfxpostready = TRUE;
+      v->gfxscenehdr = FALSE;
+      E("step 7a: HDR render target not available - the post chain runs on an 8-bit target (bloom and tone mapping still apply)");
+    }
+    else
+    {
+      E("step 7a: no render target available - the world draws direct, without bloom and tone mapping");
+    }
+    if(v->gfxpostready)
+    {
+      int blurwidth = postwidth / 2 > 0 ? postwidth / 2 : 1;
+      int blurheight = postheight / 2 > 0 ? postheight / 2 : 1;
+      if(APP_POSTTARGETCREATE(&v->gfxblur[0], blurwidth, blurheight, v->gfxscenehdr, FALSE)
+         && APP_POSTTARGETCREATE(&v->gfxblur[1], blurwidth, blurheight, v->gfxscenehdr, FALSE))
+      {
+        v->gfxblurready = TRUE;
+      }
+      else
+      {
+        APP_POSTTARGETFREE(&v->gfxblur[0]);
+        APP_POSTTARGETFREE(&v->gfxblur[1]);
+        E("step 7a: bloom targets not available - bloom is off, tone mapping still applies");
+      }
+      v->gfxbrightshader = LoadShaderFromMemory(APP_GLSLPOSTVERT, APP_GLSLBRIGHTFRAG);
+      v->gfxbrightthreshold = GetShaderLocation(v->gfxbrightshader, "threshold");
+      v->gfxblurshader = LoadShaderFromMemory(APP_GLSLPOSTVERT, APP_GLSLBLURFRAG);
+      v->gfxblurdirection = GetShaderLocation(v->gfxblurshader, "direction");
+      v->gfxcompositeshader = LoadShaderFromMemory(APP_GLSLPOSTVERT, APP_GLSLCOMPOSITEFRAG);
+      v->gfxcompositebloommap = GetShaderLocation(v->gfxcompositeshader, "bloomTexture");
+      v->gfxcompositebloomstrength = GetShaderLocation(v->gfxcompositeshader, "bloomStrength");
+      v->gfxcompositeexposure = GetShaderLocation(v->gfxcompositeshader, "exposure");
+      if(v->gfxbrightshader.id == 0 || v->gfxblurshader.id == 0 || v->gfxcompositeshader.id == 0)
+      {
+        APP_POSTTARGETFREE(&v->gfxscene);
+        APP_POSTTARGETFREE(&v->gfxblur[0]);
+        APP_POSTTARGETFREE(&v->gfxblur[1]);
+        v->gfxpostready = FALSE;
+        v->gfxblurready = FALSE;
+        E("step 7a: a post shader did not compile - the world draws direct, without bloom and tone mapping");
+      }
+    }
+  }
+
   v->gfxready = TRUE;
   E("step 6: light, shadows, sky and 1024 textures with normal maps ready");
+  if(v->gfxpostready)
+  {
+    E("step 7a: bloom, ACES tone mapping and fog ready (%s scene target)",
+      v->gfxscenehdr ? "HDR" : "8-bit");
+  }
 }
 
 static void APP_GFXFREE(APP *v)
@@ -1197,6 +1602,11 @@ static void APP_GFXFREE(APP *v)
     v->gfxtextures[i] = (Texture2D){0};
     UnloadTexture(v->gfxnormals[i]);
     v->gfxnormals[i] = (Texture2D){0};
+    if(v->gfxemissives[i].id > 0)
+    {
+      UnloadTexture(v->gfxemissives[i]);
+      v->gfxemissives[i] = (Texture2D){0};
+    }
   }
   for(int i = 0; i < v->gfxfiletexturecount; i++)
   {
@@ -1207,6 +1617,10 @@ static void APP_GFXFREE(APP *v)
     if(v->gfxfiletextures[i].hasnormal)
     {
       UnloadTexture(v->gfxfiletextures[i].normal);
+    }
+    if(v->gfxfiletextures[i].hasemissive)
+    {
+      UnloadTexture(v->gfxfiletextures[i].emissive);
     }
   }
   v->gfxfiletexturecount = 0;
@@ -1232,6 +1646,27 @@ static void APP_GFXFREE(APP *v)
     v->gfxshadowdepth = 0;
   }
   v->gfxshadowready = FALSE;
+  /* step 7a: the post chain's targets and shaders */
+  APP_POSTTARGETFREE(&v->gfxscene);
+  APP_POSTTARGETFREE(&v->gfxblur[0]);
+  APP_POSTTARGETFREE(&v->gfxblur[1]);
+  v->gfxpostready = FALSE;
+  v->gfxblurready = FALSE;
+  if(v->gfxbrightshader.id > 0)
+  {
+    UnloadShader(v->gfxbrightshader);
+    v->gfxbrightshader = (Shader){0};
+  }
+  if(v->gfxblurshader.id > 0)
+  {
+    UnloadShader(v->gfxblurshader);
+    v->gfxblurshader = (Shader){0};
+  }
+  if(v->gfxcompositeshader.id > 0)
+  {
+    UnloadShader(v->gfxcompositeshader);
+    v->gfxcompositeshader = (Shader){0};
+  }
   v->gfxready = FALSE;
 }
 
@@ -1253,6 +1688,8 @@ static void APP_FREEMODELS(APP *v)
   v->blockmodelused = NULL;
   free(v->blockhasnormal);
   v->blockhasnormal = NULL;
+  free(v->blockhasemissive);
+  v->blockhasemissive = NULL;
   v->blockmodelcount = 0;
 }
 
@@ -1272,7 +1709,8 @@ static void APP_BUILDMODELS(APP *v)
   v->blockmodels = (Model *)calloc((size_t)v->map->count, sizeof(Model));
   v->blockmodelused = (BOOL *)calloc((size_t)v->map->count, sizeof(BOOL));
   v->blockhasnormal = (BOOL *)calloc((size_t)v->map->count, sizeof(BOOL));
-  if(!v->blockmodels || !v->blockmodelused || !v->blockhasnormal)
+  v->blockhasemissive = (BOOL *)calloc((size_t)v->map->count, sizeof(BOOL));
+  if(!v->blockmodels || !v->blockmodelused || !v->blockhasnormal || !v->blockhasemissive)
   {
     APP_FREEMODELS(v);
     return;
@@ -1344,15 +1782,19 @@ static void APP_BUILDMODELS(APP *v)
        overrides the built-in of the same name), then the
        built-in - and carries its normal map into the
        material's normal slot, where raylib binds it to
-       texture unit 2 for the lit shader. Every material
-       draws through the one lit shader now; water keeps
-       its own variant for the UV wobble. What separated
-       the materials in step 5 (metal's glint, emissive's
-       glow) is per-draw uniforms in APP_DRAWMAP. */
+       texture unit 2 for the lit shader. Step 7a adds
+       the emissive map in the emission slot (unit 5)
+       the same way. Every material draws through the
+       one lit shader now; water keeps its own variant
+       for the UV wobble. What separated the materials
+       in step 5 (metal's glint, emissive's glow) is
+       per-draw uniforms in APP_DRAWMAP. */
     Texture2D diffuse = {0};
     Texture2D normalmap = {0};
     BOOL hasnormal = FALSE;
-    APP_RESOLVETEXTURE(v, block, &diffuse, &normalmap, &hasnormal);
+    Texture2D emissivemap = {0};
+    BOOL hasemissive = FALSE;
+    APP_RESOLVETEXTURE(v, block, &diffuse, &normalmap, &hasnormal, &emissivemap, &hasemissive);
     if(diffuse.id > 0)
     {
       SetMaterialTexture(&model.materials[0], MATERIAL_MAP_DIFFUSE, diffuse);
@@ -1362,6 +1804,15 @@ static void APP_BUILDMODELS(APP *v)
       SetMaterialTexture(&model.materials[0], MATERIAL_MAP_NORMAL, normalmap);
     }
     v->blockhasnormal[i] = hasnormal;
+    /* Step 7a: the emissive map rides in the material's
+       emission slot; raylib binds it to texture unit 5
+       on every draw and the lit shader's texture5
+       sampler reads it there (APP_LOADLITSHADER). */
+    if(hasemissive)
+    {
+      SetMaterialTexture(&model.materials[0], MATERIAL_MAP_EMISSION, emissivemap);
+    }
+    v->blockhasemissive[i] = hasemissive;
     if(block->material == WORLDMAPMATERIAL_WATER)
     {
       model.materials[0].shader = v->gfxwater.shader;
@@ -2591,7 +3042,15 @@ static void APP_COLLECTLIGHTS(APP *v)
    is the same for every block this frame - the sun and
    ambient from this frame's daylight, the camera, the
    shadow map's matrix and slot, and the point lights
-   APP_COLLECTLIGHTS picked. */
+   APP_COLLECTLIGHTS picked.
+   Step 7a adds the fog: the sky's horizon colour (the
+   colour distant things dissolve into, so the world's
+   edge meets the sky seamlessly) and the density - the
+   map's own when its `fog` field named one (a negative
+   density is its "off", served here as 0), the client
+   default when it named none. The space sky's horizon
+   is near-black, so fog there is a fall into darkness,
+   which is what a horizon on another planet should do. */
 static void APP_SETFRAMEUNIFORMS(APP *v, APPLITSHADER *s, float time)
 {
   if(s->shader.id == 0)
@@ -2603,7 +3062,21 @@ static void APP_SETFRAMEUNIFORMS(APP *v, APPLITSHADER *s, float time)
                      v->daylight.sung * v->daylight.sunintensity * 1.15f,
                      v->daylight.sunb * v->daylight.sunintensity * 1.15f};
   float ambient[3] = {v->daylight.ambientr, v->daylight.ambientg, v->daylight.ambientb};
+  float fogcol[3] = {v->daylight.skyr / 255.0f, v->daylight.skyg / 255.0f, v->daylight.skyb / 255.0f};
+  float fogdensity = APP_FOGDEFAULTDENSITY;
+  if(v->map && v->map->fogset)
+  {
+    fogdensity = v->map->fogdensity > 0.0f ? v->map->fogdensity : 0.0f;
+  }
   float camera[3] = {v->px, v->py + 1.62f, v->pz};
+  if(s->fogcolour >= 0)
+  {
+    SetShaderValue(s->shader, s->fogcolour, fogcol, SHADER_UNIFORM_VEC3);
+  }
+  if(s->fogdensity >= 0)
+  {
+    SetShaderValue(s->shader, s->fogdensity, &fogdensity, SHADER_UNIFORM_FLOAT);
+  }
   if(s->sundirection >= 0)
   {
     SetShaderValue(s->shader, s->sundirection, sundir, SHADER_UNIFORM_VEC3);
@@ -2798,8 +3271,12 @@ static void APP_DRAWSKY(APP *v, Camera3D camera)
    shader (APP_DRAWWORLD has already fed it the frame's
    sun, ambient, shadow and point lights); what differs
    per block is set here, per draw - the emissive
-   factor, the specular pair for the block's material,
-   and whether its material carries a normal map. */
+   strength, the specular pair for the block's material,
+   and whether its material carries a normal map.
+   Step 7a: the emissive strength is the material's own
+   (see the draw below), and a block whose material
+   carries an emissive map says so with the matching
+   switch, the normal map's shape. */
 static void APP_DRAWMAP(APP *v)
 {
   for(int i = 0; i < v->map->count; i++)
@@ -2828,7 +3305,25 @@ static void APP_DRAWMAP(APP *v)
       if(v->gfxready)
       {
         APPLITSHADER *s = block->material == WORLDMAPMATERIAL_WATER ? &v->gfxwater : &v->gfxlit;
-        float emissive = block->material == WORLDMAPMATERIAL_EMISSIVE ? 1.0f : 0.0f;
+        /* Step 7a: the emissive strength is the material
+           name's, as the specular pair below is: the
+           emissive material burns at full strength in
+           its own colour (its map, when it carries one,
+           is the glow's picture); any other material
+           only glows through an emissive map it carries
+           - the lit windows - at the frame's windowglow,
+           which daylight.c drives from the time of day,
+           so a city's glass is dark at noon and lit at
+           midnight without the map saying a word. */
+        float emissive = 0.0f;
+        if(block->material == WORLDMAPMATERIAL_EMISSIVE)
+        {
+          emissive = 1.35f;
+        }
+        else if(v->blockhasemissive && v->blockhasemissive[i])
+        {
+          emissive = v->daylight.windowglow;
+        }
         float specular[2] = {0.12f, 24.0f}; /* matte */
         if(block->material == WORLDMAPMATERIAL_METAL)
         {
@@ -2851,9 +3346,14 @@ static void APP_DRAWMAP(APP *v)
           specular[1] = 1.0f;
         }
         float usenormal = (v->blockhasnormal && v->blockhasnormal[i]) ? 1.0f : 0.0f;
+        float useemissivemap = (v->blockhasemissive && v->blockhasemissive[i]) ? 1.0f : 0.0f;
         if(s->emissive >= 0)
         {
           SetShaderValue(s->shader, s->emissive, &emissive, SHADER_UNIFORM_FLOAT);
+        }
+        if(s->useemissivemap >= 0)
+        {
+          SetShaderValue(s->shader, s->useemissivemap, &useemissivemap, SHADER_UNIFORM_FLOAT);
         }
         if(s->specular >= 0)
         {
@@ -2900,6 +3400,96 @@ static void APP_DRAWGRIDAT(float y)
   }
 }
 
+/* Step 7a: the post chain's screen half. The scene is
+   already drawn (into gfxscene's target, by
+   APP_DRAWWORLD); here the bright pass lifts what
+   outshines the lit world into the first blur target
+   (downsampled to half size in the same draw), the
+   separable blur ping-pongs it - twice across, twice
+   down, the second pair at double radius - and the
+   composite lays scene + glow on the screen through
+   the ACES curve. The bloom texture rides texture
+   unit 1 for the composite, bound by hand the way the
+   shadow map rides its unit for the lit shader. When
+   the blur targets never stood, the composite still
+   runs with the bloom strength at 0: ACES alone. */
+static void APP_POSTCOMPOSITE(APP *v)
+{
+  Texture2D scene = v->gfxscene.target.texture;
+  Rectangle scenesource = (Rectangle){0.0f, 0.0f, (float)v->gfxscene.width, -(float)v->gfxscene.height};
+  if(v->gfxblurready)
+  {
+    Rectangle blursource = (Rectangle){0.0f, 0.0f, (float)v->gfxblur[0].width, -(float)v->gfxblur[0].height};
+    Rectangle blurdest = (Rectangle){0.0f, 0.0f, (float)v->gfxblur[0].width, (float)v->gfxblur[0].height};
+    float threshold = 1.25f;
+    BeginTextureMode(v->gfxblur[0].target);
+    BeginShaderMode(v->gfxbrightshader);
+    if(v->gfxbrightthreshold >= 0)
+    {
+      SetShaderValue(v->gfxbrightshader, v->gfxbrightthreshold, &threshold, SHADER_UNIFORM_FLOAT);
+    }
+    DrawTexturePro(scene, scenesource, blurdest, (Vector2){0.0f, 0.0f}, 0.0f, WHITE);
+    EndShaderMode();
+    EndTextureMode();
+    for(int pass = 0; pass < 2; pass++)
+    {
+      float radius = pass == 0 ? 1.0f : 2.0f;
+      float horizontal[2] = {radius / (float)v->gfxblur[0].width, 0.0f};
+      float vertical[2] = {0.0f, radius / (float)v->gfxblur[0].height};
+      BeginTextureMode(v->gfxblur[1].target);
+      BeginShaderMode(v->gfxblurshader);
+      if(v->gfxblurdirection >= 0)
+      {
+        SetShaderValue(v->gfxblurshader, v->gfxblurdirection, horizontal, SHADER_UNIFORM_VEC2);
+      }
+      DrawTexturePro(v->gfxblur[0].target.texture, blursource, blurdest, (Vector2){0.0f, 0.0f}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+      BeginTextureMode(v->gfxblur[0].target);
+      BeginShaderMode(v->gfxblurshader);
+      if(v->gfxblurdirection >= 0)
+      {
+        SetShaderValue(v->gfxblurshader, v->gfxblurdirection, vertical, SHADER_UNIFORM_VEC2);
+      }
+      DrawTexturePro(v->gfxblur[1].target.texture, blursource, blurdest, (Vector2){0.0f, 0.0f}, 0.0f, WHITE);
+      EndShaderMode();
+      EndTextureMode();
+    }
+  }
+  float bloomstrength = v->gfxblurready ? 0.65f : 0.0f;
+  float exposure = 1.15f;
+  BeginShaderMode(v->gfxcompositeshader);
+  if(v->gfxcompositebloommap >= 0)
+  {
+    int unit = 1;
+    SetShaderValue(v->gfxcompositeshader, v->gfxcompositebloommap, &unit, SHADER_UNIFORM_INT);
+  }
+  if(v->gfxcompositebloomstrength >= 0)
+  {
+    SetShaderValue(v->gfxcompositeshader, v->gfxcompositebloomstrength, &bloomstrength, SHADER_UNIFORM_FLOAT);
+  }
+  if(v->gfxcompositeexposure >= 0)
+  {
+    SetShaderValue(v->gfxcompositeshader, v->gfxcompositeexposure, &exposure, SHADER_UNIFORM_FLOAT);
+  }
+  if(v->gfxblurready)
+  {
+    rlActiveTextureSlot(1);
+    rlEnableTexture(v->gfxblur[0].colour);
+    rlActiveTextureSlot(0);
+  }
+  DrawTexturePro(scene, scenesource,
+                 (Rectangle){0.0f, 0.0f, (float)GetScreenWidth(), (float)GetScreenHeight()},
+                 (Vector2){0.0f, 0.0f}, 0.0f, WHITE);
+  EndShaderMode();
+  if(v->gfxblurready)
+  {
+    rlActiveTextureSlot(1);
+    rlEnableTexture(0);
+    rlActiveTextureSlot(0);
+  }
+}
+
 static void APP_DRAWWORLD(APP *v)
 {
   float cosheading = cosf(v->pitch);
@@ -2936,6 +3526,19 @@ static void APP_DRAWWORLD(APP *v)
     v->shadowactive = FALSE;
   }
 
+  /* Step 7a: when the post chain stands, the 3D scene
+     renders into its scene target and APP_POSTCOMPOSITE
+     puts it on the screen through bloom and the ACES
+     curve; the name labels and the HUD further down
+     stay outside the chain, crisp and unbloomed.
+     Without a target the scene draws direct to the
+     window, exactly as step 6 did (and there the
+     window's MSAA is what smooths it). */
+  BOOL post = v->gfxpostready;
+  if(post)
+  {
+    BeginTextureMode(v->gfxscene.target);
+  }
   ClearBackground((Color){(unsigned char)v->daylight.skyr, (unsigned char)v->daylight.skyg,
                           (unsigned char)v->daylight.skyb, 255});
   BeginMode3D(camera);
@@ -2981,9 +3584,14 @@ static void APP_DRAWWORLD(APP *v)
       float emissive = 0.0f;
       float specular[2] = {0.05f, 8.0f};
       float usenormal = 0.0f;
+      float useemissivemap = 0.0f;
       if(v->gfxlit.emissive >= 0)
       {
         SetShaderValue(v->gfxlit.shader, v->gfxlit.emissive, &emissive, SHADER_UNIFORM_FLOAT);
+      }
+      if(v->gfxlit.useemissivemap >= 0)
+      {
+        SetShaderValue(v->gfxlit.shader, v->gfxlit.useemissivemap, &useemissivemap, SHADER_UNIFORM_FLOAT);
       }
       if(v->gfxlit.specular >= 0)
       {
@@ -3047,6 +3655,12 @@ static void APP_DRAWWORLD(APP *v)
   }
 
   EndMode3D();
+
+  if(post)
+  {
+    EndTextureMode();
+    APP_POSTCOMPOSITE(v);
+  }
 
   /* name labels over the capsules - skipped while the
      peer is behind the camera, where the projection
@@ -3144,11 +3758,19 @@ static void APP_DRAWWORLD(APP *v)
       localtime_r(&now, &local);
       snprintf(skytxt, sizeof(skytxt), " - sky: day/night %02d:%02d", local.tm_hour, local.tm_min);
     }
+    /* step 7a: whether the post chain is finishing the
+       frame, and on which target - absent when the
+       world draws direct */
+    char posttxt[24] = "";
+    if(v->gfxpostready)
+    {
+      snprintf(posttxt, sizeof(posttxt), " - post: %s", v->gfxscenehdr ? "hdr" : "8-bit");
+    }
     snprintf(debug, sizeof(debug),
-             "FPS %d - service %.1f ms (max %.1f ms) - packages/s: control %d, movement %d, chat %d, pcm %d, other %d - connection dropped: %dx - %.200s%s%s",
+             "FPS %d - service %.1f ms (max %.1f ms) - packages/s: control %d, movement %d, chat %d, pcm %d, other %d - connection dropped: %dx - %.200s%s%s%s",
              GetFPS(), v->servicelastms, v->servicemaxms,
              v->showncontrol, v->shownmovement, v->shownchat, v->shownpcm, v->shownother,
-             v->disconnects, v->mapstatus, paused, skytxt);
+             v->disconnects, v->mapstatus, paused, skytxt, posttxt);
     DrawText(debug, 16, 42, 16, DARKGRAY);
     if(v->client && !WEBSOCKETCLIENT_ISCONNECTED(v->client))
     {
@@ -3190,6 +3812,20 @@ static void APP_DRAWWORLD(APP *v)
 
 void APP_RUN(APP *v)
 {
+  /* Step 7a: MSAA 4x on the window, asked for before
+     the window exists (the flag is a hint - a machine
+     that cannot give it simply runs without, no log
+     line of ours can see the difference). It smooths
+     everything drawn straight to the window: the login
+     and Upworld scenes, and the world itself whenever
+     the post chain could not stand and the world draws
+     direct. The post chain's scene pass renders into
+     its own target, where rlgl offers no multisample
+     render target in either raylib line this client
+     builds against (5.5 and master alike) - there the
+     ACES composite is the finish, and the day a raylib
+     grows one, the scene target is where it lands. */
+  SetConfigFlags(FLAG_MSAA_4X_HINT);
   InitWindow(1280, 720, "Yvonta Subworlds");
   SetExitKey(0);
   SetTargetFPS(60);
