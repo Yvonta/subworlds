@@ -7,6 +7,35 @@ documented in the README's step sections and its
 "Verified here" notes; this log starts with step 7a,
 the first step built after it was opened.
 
+## 2026-12-28 (late) - Bug fix: map meshes never reached the GPU
+
+Found live by Dirk while testing two converted worlds
+(the 1993 REND386 Dactyl Nightmare and a VRML version of
+it): every mesh block was invisible - in the PLG world,
+in the VRML world, and in the step 5 mesh demo itself
+(the Flatiron showed its label and nothing else), while
+boxes and spheres drew normally. The map data was never
+at fault: the client parser kept every block, and the
+debug line counted them.
+
+Cause: `APP_BUILDMODELS` builds a map mesh by hand and
+hands it to `LoadModelFromMesh`. raylib uploads the
+GenMesh* family itself, but `LoadModelFromMesh` only
+wraps the struct - on raylib 5.5 and on master alike -
+so a hand-built mesh keeps vboId 0 on every buffer and
+DrawMesh draws nothing. The bug dates from step 5; it
+stayed hidden because every verification since then was
+parser-level and nothing ever rendered a mesh in a test.
+
+Fix: one call, `UploadMesh(&mesh, false)`, after the
+hand-built mesh's arrays are copied in APP_BUILDMODELS
+(a no-op on an already-uploaded mesh, so it is safe on
+both raylib lines Dirk builds against). The stub raylib
+header gained the declaration. Suite still 369/369;
+app.c compiles warning-free against the stub headers.
+Only a live rebuild proves the render itself - Dirk's
+Flatiron test is the check.
+
 ## 2026-12-28 - Step 7a: the night pack (bloom, ACES, emissive maps, lit windows, fog, MSAA)
 
 Commissioned by Dirk the same day he set the visual

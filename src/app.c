@@ -1760,6 +1760,19 @@ static void APP_BUILDMODELS(APP *v)
         memcpy(mesh.texcoords, block->uvs, (size_t)block->vertexcount * 2 * sizeof(float));
         memcpy(mesh.normals, block->normals, (size_t)block->vertexcount * 3 * sizeof(float));
         memcpy(mesh.indices, block->indices, (size_t)block->indexcount * sizeof(unsigned short));
+        /* raylib never uploads a hand-built mesh for
+           you: the GenMesh* family uploads itself and
+           LoadModelFromMesh only wraps the struct, so
+           without this call the mesh has no GPU buffers
+           and DrawMesh draws nothing at all. (Found live
+           2026-12-28: every map mesh invisible - the
+           step 5 Flatiron demo included - while boxes
+           and spheres, all GenMesh, drew fine. The bug
+           was there since step 5; every test since then
+           was parser-level and never rendered.) On an
+           already-uploaded mesh UploadMesh is a no-op,
+           so this is safe on raylib 5.5 and master. */
+        UploadMesh(&mesh, false);
         built = TRUE;
       }
       else
